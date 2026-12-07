@@ -27,8 +27,8 @@ internal object TextFileExtractor {
         }
 
         val isPdf = file.extension.equals("pdf", ignoreCase = true) || hasPdfHeader(file)
-        val extracted = if (isPdf) {
-            try {
+        val finalText = if (isPdf) {
+            val extracted = try {
                 initializePdf()
                 PDDocument.load(file).use { document ->
                     val stripper = PDFTextStripper().apply { sortByPosition = true }
@@ -44,6 +44,7 @@ internal object TextFileExtractor {
             } catch (e: Exception) {
                 throw IOException("Erreur lors de l'extraction du texte PDF : ${e.message ?: e.javaClass.simpleName}", e)
             }
+            Normalizer.normalize(extracted, Normalizer.Form.NFKC)
         } else {
             try {
                 file.readText(Charsets.UTF_8).removePrefix("\uFEFF")
@@ -52,11 +53,10 @@ internal object TextFileExtractor {
             }
         }
 
-        val normalized = Normalizer.normalize(extracted, Normalizer.Form.NFKC)
-        if (normalized.isBlank()) {
+        if (finalText.isBlank()) {
             throw IOException("Le fichier ne contient aucun texte exploitable")
         }
-        return normalized
+        return finalText
     }
 
     private fun resolveFile(path: String): File {
