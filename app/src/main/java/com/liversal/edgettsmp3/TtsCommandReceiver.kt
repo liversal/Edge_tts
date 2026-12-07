@@ -18,6 +18,7 @@ class TtsCommandReceiver : BroadcastReceiver() {
         val serviceIntent = Intent(context, TtsForegroundService::class.java).apply {
             action = TtsForegroundService.ACTION_CONVERT
             putExtra(TtsForegroundService.EXTRA_TEXT, intent.getStringExtra(TtsForegroundService.EXTRA_TEXT))
+            putExtra(TtsForegroundService.EXTRA_TEXT_FILE, intent.getStringExtra(TtsForegroundService.EXTRA_TEXT_FILE))
             putExtra(
                 TtsForegroundService.EXTRA_AUDIO_FILE,
                 intent.getStringExtra(TtsForegroundService.EXTRA_AUDIO_FILE)
