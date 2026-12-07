@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.example.R
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -55,6 +56,7 @@ class TtsForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        PDFBoxResourceLoader.init(applicationContext)
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createNotificationChannel()
         languageSplitter = LanguageSplitter()
@@ -140,7 +142,7 @@ class TtsForegroundService : Service() {
         val rawText = try {
             val sourceFilePath = job.textFile?.trim()?.takeIf { it.isNotEmpty() }
             if (sourceFilePath != null) {
-                TextFileExtractor.extract(sourceFilePath, applicationContext)
+                TextFileExtractor.extract(sourceFilePath)
             } else {
                 job.text?.takeIf { it.isNotBlank() }
                     ?: throw IOException("Aucun texte fourni : renseignez l'extra 'text' ou 'text_file'.")
