@@ -79,4 +79,59 @@ class TextFileExtractorTest {
             file.delete()
         }
     }
+    private fun positionedGlyph(
+        text: String,
+        x: Float,
+        y: Float = 10f,
+        width: Float = 5f,
+        spaceWidth: Float = 4f
+    ) = PositionedPdfGlyph(text, x, y, width, spaceWidth, 12f)
+
+    @Test
+    fun `rebuilds Arabic text from right to left`() {
+        val result = ArabicPdfTextReconstructor.reconstructLine(
+            listOf(positionedGlyph("م", 10f), positionedGlyph("س", 20f), positionedGlyph("ر", 30f))
+        )
+        assertEquals("رسم", result)
+    }
+
+    @Test
+    fun `keeps real spaces and removes null characters`() {
+        val result = ArabicPdfTextReconstructor.reconstructLine(
+            listOf(
+                positionedGlyph("ب", 10f),
+                positionedGlyph(" ", 15f, width = 4f),
+                positionedGlyph("م", 25f),
+                positionedGlyph("\u0000", 30f)
+            )
+        )
+        assertEquals("م ب", result)
+        assertFalse(result.contains('\u0000'))
+    }
+
+    @Test
+    fun `keeps Latin and digit sequences in left to right order`() {
+        val result = ArabicPdfTextReconstructor.reconstructLine(
+            listOf(
+                positionedGlyph("1", 10f),
+                positionedGlyph("2", 20f),
+                positionedGlyph("A", 30f),
+                positionedGlyph("B", 40f)
+            )
+        )
+        assertEquals("AB12", result)
+    }
+
+    @Test
+    fun `sorts reconstructed lines from top to bottom`() {
+        val result = ArabicPdfTextReconstructor.reconstruct(
+            listOf(
+                positionedGlyph("ب", 10f, y = 30f),
+                positionedGlyph("ا", 20f, y = 10f)
+            )
+        )
+        assertTrue(result.startsWith("ا"))
+        assertTrue(result.endsWith("ب"))
+    }
+
 }
