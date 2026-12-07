@@ -35,9 +35,18 @@ Ajouter les extras suivants (tous de type String) :
 
 | Nom | Obligatoire | Valeur |
 |---|---:|---|
-| `text` | Oui | Texte à prononcer, par exemple `{lv=mon_texte}` |
+| `text` | Non* | Texte à prononcer directement, par exemple `{lv=mon_texte}` |
+| `text_file` | Non* | Chemin absolu d'un fichier texte UTF-8 ou PDF à lire |
 | `audio_file` | Non | Chemin absolu du MP3 de sortie |
 | `voice` | Non | `auto` ou nom exact d'une voix Edge TTS |
+
+Exemple de chemin de fichier source :
+
+`/storage/emulated/0/Documents/mon_document.pdf`
+
+L'extra `text_file` est prioritaire sur `text` lorsqu'il est présent et non vide. Il accepte un chemin absolu ou une URI locale `file://`. Les fichiers PDF sont extraits avec PDFBox ; les autres fichiers sont lus en UTF-8 et un BOM éventuel est retiré. Le texte PDF est normalisé en Unicode NFKC, notamment pour rendre les formes de présentation arabes compatibles avec la détection linguistique.
+
+*Il faut fournir au moins l'un des deux extras `text` ou `text_file`. Si les deux sont absents ou vides, ou si le fichier n'existe pas, est illisible, protégé par mot de passe ou ne contient aucun texte exploitable, le broadcast `ACTION_RESULT` renvoie `success=false`, `status=error` et un message explicatif dans `error`.
 
 Exemple de chemin de sortie :
 
