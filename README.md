@@ -37,6 +37,7 @@ Ajouter les extras suivants (tous de type String) :
 |---|---:|---|
 | `text` | Non* | Texte à prononcer directement, par exemple `{lv=mon_texte}` |
 | `text_file` | Non* | Chemin absolu d'un fichier texte UTF-8 ou PDF à lire |
+| `extracted_text_file` | Non | Chemin absolu du fichier `.txt` qui contiendra le texte extrait avant synthèse |
 | `audio_file` | Non | Chemin absolu du MP3 de sortie |
 | `voice` | Non | `auto` ou nom exact d'une voix Edge TTS |
 
@@ -44,7 +45,7 @@ Exemple de chemin de fichier source :
 
 `/storage/emulated/0/Documents/mon_document.pdf`
 
-L'extra `text_file` est prioritaire sur `text` lorsqu'il est présent et non vide. Il accepte un chemin absolu ou une URI locale `file://`. Les fichiers PDF sont extraits avec PDFBox ; les autres fichiers sont lus en UTF-8 et un BOM éventuel est retiré. Le texte PDF est normalisé en Unicode NFKC, notamment pour rendre les formes de présentation arabes compatibles avec la détection linguistique.
+L'extra `text_file` est prioritaire sur `text` lorsqu'il est présent et non vide. Il accepte un chemin absolu ou une URI locale `file://`. Les fichiers PDF sont extraits avec PDFBox ; les autres fichiers sont lus en UTF-8 et un BOM éventuel est retiré. Le texte PDF est normalisé en Unicode NFKC, notamment pour rendre les formes de présentation arabes compatibles avec la détection linguistique. Si `extracted_text_file` est fourni, le texte exact obtenu après extraction et normalisation est enregistré en UTF-8 à cet emplacement, avant le découpage linguistique et l'appel à Edge TTS. Le dossier parent est créé si nécessaire. Le chemin est renvoyé dans l'extra `extracted_text_file` du broadcast `ACTION_RESULT`, même si la synthèse échoue après l'enregistrement. Ce fichier ne doit pas être le même que le PDF source ou le MP3 de sortie.
 
 *Il faut fournir au moins l'un des deux extras `text` ou `text_file`. Si les deux sont absents ou vides, ou si le fichier n'existe pas, est illisible, protégé par mot de passe ou ne contient aucun texte exploitable, le broadcast `ACTION_RESULT` renvoie `success=false`, `status=error` et un message explicatif dans `error`.
 
@@ -72,6 +73,7 @@ Le broadcast de résultat contient :
 | `status` | String | `success` ou `error` |
 | `audio_file` | String | Chemin du MP3 en cas de succès, chaîne vide en cas d'échec |
 | `error` | String | Message d'erreur en cas d'échec, chaîne vide en cas de succès |
+| `extracted_text_file` | String | Chemin du texte extrait enregistré, ou chaîne vide si aucun chemin n'a été demandé |
 
 Dans MacroDroid, enregistrer l'extra `audio_file` dans une variable chaîne lorsque `status` vaut `success`. En cas d'erreur, enregistrer `error` et consulter son contenu. Le traitement est asynchrone : attendre le broadcast de résultat plutôt que supposer que le fichier existe immédiatement après l'envoi de la demande.
 
