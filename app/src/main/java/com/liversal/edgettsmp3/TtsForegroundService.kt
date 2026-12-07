@@ -24,9 +24,7 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
+import java.io.SyncFailedException
 
 /**
  * Service de premier plan (dataSync) totalement sans interface exécutant
@@ -233,75 +231,7 @@ class TtsForegroundService : Service() {
     }
 
     private fun writeMp3Atomically(targetFile: File, audioParts: List<ByteArray>) {
-        val parentDir = targetFile.parentFile
-            ?: throw IOException("Chemin de destination invalide : ${targetFile.path}")
-
-        if (!parentDir.exists() && !parentDir.mkdirs() && !parentDir.exists()) {
-            throw IOException("Impossible de créer le dossier parent : ${parentDir.absolutePath}")
-        }
-
-        val tempFile = File(
-            parentDir,
-            ".${targetFile.name}.${System.currentTimeMillis()}.${Thread.currentThread().id}.tmp"
-        )
-
-        var movedSuccessfully = false
-        try {
-            FileOutputStream(tempFile).use { fos ->
-                BufferedOutputStream(fos, 32 * 1024).use { bos ->
-                    for (part in audioParts) {
-                        bos.write(part)
-                    }
-                    bos.flush()
-                }
-                fos.fd.sync()
-            }
-
-            if (!tempFile.exists() || tempFile.length() <= 0L) {
-                throw IOException("Le fichier MP3 généré est vide.")
-            }
-
-            moveAtomicallyWithFallback(tempFile, targetFile)
-            movedSuccessfully = true
-        } finally {
-            if (!movedSuccessfully && tempFile.exists()) {
-                tempFile.delete()
-            }
-        }
-    }
-
-    private fun moveAtomicallyWithFallback(source: File, destination: File) {
-        try {
-            Files.move(
-                source.toPath(),
-                destination.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE
-            )
-            return
-        } catch (_: AtomicMoveNotSupportedException) {
-            // Certains systèmes de fichiers Android (FUSE/sdcardfs) refusent ATOMIC_MOVE
-        } catch (_: IOException) {
-            // Repli ci-dessous
-        }
-
-        try {
-            Files.move(
-                source.toPath(),
-                destination.toPath(),
-                StandardCopyOption.REPLACE_EXISTING
-            )
-            return
-        } catch (_: IOException) {
-            // Repli final renameTo
-        }
-
-        if (destination.exists() && !destination.delete()) {
-            throw IOException("Impossible d'écraser le fichier existant : ${destination.absolutePath}")
-        }
-        if (!source.renameTo(destination)) {
-            throw IOException("Impossible de renommer le fichier temporaire vers : ${destination.absolutePath}")
-        }
+        Mp3FileWriter.writeAtomically(targetFile, audioParts)
     }
 
     private fun createNotificationChannel() {
@@ -407,6 +337,86 @@ class TtsForegroundService : Service() {
                 putExtra(EXTRA_ERROR, if (success) "" else error)
             }
             context.sendBroadcast(resultIntent)
+        }
+    }
+}
+
+/**
+ * Écriture MP3 compatible avec le stockage partagé Android (FUSE).
+ *
+ * Le fsync peut être refusé par certains systèmes de fichiers émulés :
+ * les données déjà flushées restent écrites et cette seule erreur ne doit
+ * pas annuler une synthèse entièrement terminée.
+ */
+internal object Mp3FileWriter {
+
+    fun writeAtomically(targetFile: File, audioParts: List<ByteArray>) {
+        val parentDir = targetFile.parentFile
+            ?: throw IOException("Chemin de destination invalide : ${targetFile.path}")
+
+        if (!parentDir.exists() && !parentDir.mkdirs() && !parentDir.exists()) {
+            throw IOException("Impossible de créer le dossier parent : ${parentDir.absolutePath}")
+        }
+
+        val tempFile = File(
+            parentDir,
+            ".${targetFile.name}.${System.currentTimeMillis()}.${Thread.currentThread().id}.tmp"
+        )
+
+        var movedSuccessfully = false
+        try {
+            // Les deux blocs use garantissent la fermeture des flux avant le renommage.
+            FileOutputStream(tempFile).use { fos ->
+                BufferedOutputStream(fos, 32 * 1024).use { bos ->
+                    for (part in audioParts) {
+                        bos.write(part)
+                    }
+                    bos.flush()
+
+                    try {
+                        fos.fd.sync()
+                    } catch (_: SyncFailedException) {
+                        // FUSE sur /storage/emulated/0 peut refuser fsync().
+                        // Ne pas faire échouer une synthèse dont les données sont flushées.
+                    }
+                }
+            }
+
+            if (!tempFile.exists() || tempFile.length() <= 0L) {
+                throw IOException("Le fichier MP3 généré est vide.")
+            }
+
+            moveTempFile(tempFile, targetFile)
+            movedSuccessfully = true
+        } finally {
+            if (!movedSuccessfully && tempFile.exists()) {
+                tempFile.delete()
+            }
+        }
+    }
+
+    /**
+     * Remplace la cible par renommage lorsque c'est possible. Si la cible ne
+     * peut pas être supprimée ou si renameTo() échoue, copie le MP3 par-dessus.
+     * Le paramètre renameTo permet de tester le chemin de repli en JVM.
+     */
+    internal fun moveTempFile(
+        tempFile: File,
+        targetFile: File,
+        renameTo: (File, File) -> Boolean = { source, destination ->
+            source.renameTo(destination)
+        }
+    ) {
+        val targetRemoved = !targetFile.exists() || targetFile.delete()
+        if (targetRemoved && renameTo(tempFile, targetFile)) {
+            return
+        }
+
+        tempFile.copyTo(targetFile, overwrite = true)
+        if (tempFile.exists() && !tempFile.delete()) {
+            throw IOException(
+                "Le MP3 a été copié, mais impossible de supprimer le fichier temporaire : ${tempFile.absolutePath}"
+            )
         }
     }
 }
