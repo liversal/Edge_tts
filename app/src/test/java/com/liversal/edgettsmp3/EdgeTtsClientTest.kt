@@ -21,13 +21,14 @@ class EdgeTtsClientTest {
     }
 
     @Test
-    fun `generateSecMsGec produces valid 64-char uppercase SHA-256 aligned to 5-minute windows`() {
+        @Test
+    fun `generateSecMsGec produces valid v2 token aligned to 5-minute windows`() {
         val t1 = EdgeTtsClient.generateSecMsGec(utcEpochSeconds = 1_700_000_100L) // floor to 1_700_000_100 % 300 == 0
         val t2 = EdgeTtsClient.generateSecMsGec(utcEpochSeconds = 1_700_000_399L) // same 5-minute window
         val t3 = EdgeTtsClient.generateSecMsGec(utcEpochSeconds = 1_700_000_400L) // next 5-minute window
 
-        assertEquals(64, t1.length)
-        assertEquals(t1, t1.uppercase())
+        assertEquals(81, t1.length)
+        assertTrue(Regex("^[0-9A-F]{16}-[0-9A-F]{64}$").matches(t1))
         assertEquals(t1, t2)
         assertTrue(t1 != t3)
     }
