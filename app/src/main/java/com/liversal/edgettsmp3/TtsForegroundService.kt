@@ -38,6 +38,7 @@ class TtsForegroundService : Service() {
     private data class ConversionJob(
         val text: String?,
         val textFile: String?,
+        val extractedTextFile: String?,
         val audioFile: String?,
         val voice: String?
     )
@@ -88,6 +89,7 @@ class TtsForegroundService : Service() {
         val job = ConversionJob(
             text = intent.getStringExtra(EXTRA_TEXT),
             textFile = intent.getStringExtra(EXTRA_TEXT_FILE),
+            extractedTextFile = intent.getStringExtra(EXTRA_EXTRACTED_TEXT_FILE),
             audioFile = intent.getStringExtra(EXTRA_AUDIO_FILE),
             voice = intent.getStringExtra(EXTRA_VOICE) ?: DEFAULT_VOICE
         )
@@ -160,6 +162,25 @@ class TtsForegroundService : Service() {
             return
         }
 
+        // Enregistre le texte exact avant le découpage linguistique et la synthèse.
+        var extractedTextFilePath = ""
+        try {
+            val requestedPreviewPath = job.extractedTextFile?.trim()?.takeIf { it.isNotEmpty() }
+            if (requestedPreviewPath != null) {
+                val previewFile = resolveExtractedTextFile(requestedPreviewPath, job.textFile, job.audioFile)
+                writeExtractedText(previewFile, rawText)
+                extractedTextFilePath = previewFile.absolutePath
+            }
+        } catch (e: Exception) {
+            sendResultBroadcast(
+                context = this,
+                success = false,
+                audioFile = "",
+                error = "Impossible d'enregistrer le texte extrait : ${e.message ?: e.javaClass.simpleName}"
+            )
+            return
+        }
+
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         val wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
             setReferenceCounted(false)
@@ -181,6 +202,7 @@ class TtsForegroundService : Service() {
                     context = this,
                     success = false,
                     audioFile = "",
+                    extractedTextFile = extractedTextFilePath,
                     error = "Aucun contenu prononçable trouvé dans le texte fourni."
                 )
                 return
@@ -215,6 +237,7 @@ class TtsForegroundService : Service() {
                 context = this,
                 success = true,
                 audioFile = targetFile.absolutePath,
+                extractedTextFile = extractedTextFilePath,
                 error = ""
             )
         } catch (t: Throwable) {
@@ -222,6 +245,7 @@ class TtsForegroundService : Service() {
                 context = this,
                 success = false,
                 audioFile = "",
+                extractedTextFile = extractedTextFilePath,
                 error = t.message?.takeIf { it.isNotBlank() }
                     ?: "Erreur lors de la conversion TTS (${t.javaClass.simpleName})."
             )
@@ -234,6 +258,35 @@ class TtsForegroundService : Service() {
                 }
             }
         }
+    }
+
+    private fun resolveExtractedTextFile(
+        requestedPath: String,
+        sourceTextFile: String?,
+        audioFile: String?
+    ): File {
+        val preview = File(requestedPath).absoluteFile
+        val source = sourceTextFile?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            if (it.startsWith("file://", ignoreCase = true)) {
+                runCatching { java.net.URI(it).path }.getOrNull()
+            } else it
+        }?.let { File(it).absoluteFile }
+        val audio = audioFile?.trim()?.takeIf { it.isNotEmpty() }?.let { File(it).absoluteFile }
+        if (source != null && preview.canonicalFile == source.canonicalFile) {
+            throw IOException("Le fichier texte extrait ne peut pas remplacer le fichier PDF source.")
+        }
+        if (audio != null && preview.canonicalFile == audio.canonicalFile) {
+            throw IOException("Le fichier texte extrait et le MP3 doivent avoir des chemins différents.")
+        }
+        return preview
+    }
+
+    private fun writeExtractedText(file: File, text: String) {
+        val parent = file.parentFile ?: throw IOException("Chemin de sortie du texte invalide.")
+        if (!parent.exists() && !parent.mkdirs() && !parent.exists()) {
+            throw IOException("Impossible de créer le dossier : ${parent.absolutePath}")
+        }
+        file.writeText(text, Charsets.UTF_8)
     }
 
     private fun resolveTargetFile(audioFileExtra: String?): File {
@@ -325,6 +378,7 @@ class TtsForegroundService : Service() {
 
         const val EXTRA_TEXT = "text"
         const val EXTRA_TEXT_FILE = "text_file"
+        const val EXTRA_EXTRACTED_TEXT_FILE = "extracted_text_file"
         const val EXTRA_AUDIO_FILE = "audio_file"
         const val EXTRA_VOICE = "voice"
 
@@ -344,7 +398,8 @@ class TtsForegroundService : Service() {
             context: Context,
             success: Boolean,
             audioFile: String,
-            error: String
+            error: String,
+            extractedTextFile: String = ""
         ) {
             val resultIntent = Intent(ACTION_RESULT).apply {
                 addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
@@ -352,6 +407,7 @@ class TtsForegroundService : Service() {
                 putExtra(EXTRA_STATUS, if (success) "success" else "error")
                 putExtra(EXTRA_AUDIO_FILE, if (success) audioFile else "")
                 putExtra(EXTRA_ERROR, if (success) "" else error)
+                putExtra(EXTRA_EXTRACTED_TEXT_FILE, extractedTextFile)
             }
             context.sendBroadcast(resultIntent)
         }
