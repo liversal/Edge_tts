@@ -40,9 +40,10 @@ internal object TextFileExtractor {
                     }.getText(document)
 
                     if (shouldUseContentStreamOrderForArabic(positionSortedText)) {
-                        PDFTextStripper().apply {
-                            sortByPosition = false
-                        }.getText(document)
+                        // Pour l'arabe, reconstruire les lignes depuis les coordonnées
+                        // de chaque glyphe. Le flux de contenu et le tri standard de
+                        // PDFTextStripper ne préservent pas l'ordre de lecture de ce PDF.
+                        ArabicPdfTextStripper().getText(document)
                     } else {
                         positionSortedText
                     }
