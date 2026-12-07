@@ -59,7 +59,7 @@ class TextFileExtractorTest {
 
     @Test
     fun `detects Arabic presentation forms before choosing PDF order`() {
-        val arabicPresentationForms = "\\uFEFB\\uFE8D\\uFE91\\uFEAE"
+        val arabicPresentationForms = "\uFEFB\uFE8D\uFE91\uFEAE"
         assertTrue(TextFileExtractor.shouldUseContentStreamOrderForArabic(arabicPresentationForms))
     }
 
