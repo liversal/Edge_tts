@@ -157,9 +157,18 @@ internal object ArabicPdfTextReconstructor {
             if (cleaned.isEmpty()) continue
 
             if (cleaned.all { it.isWhitespace() }) {
-                flushLeftToRightRun()
-                if (isMeaningfulSpace(glyph) && result.isNotEmpty() && result.last() != ' ') {
-                    result.append(' ')
+                // Une séquence latine peut contenir plusieurs mots (ex. "ABC 12").
+                // Comme les glyphes ont été parcourus de droite à gauche, l'espace
+                // doit rester dans le même tampon pour inverser toute la séquence
+                // d'un seul bloc au moment de rencontrer le texte arabe suivant.
+                if (isMeaningfulSpace(glyph)) {
+                    if (leftToRightRun.isNotEmpty()) {
+                        if (leftToRightRun.lastOrNull() != " ") {
+                            leftToRightRun += " "
+                        }
+                    } else if (result.isNotEmpty() && result.last() != ' ') {
+                        result.append(' ')
+                    }
                 }
                 continue
             }
