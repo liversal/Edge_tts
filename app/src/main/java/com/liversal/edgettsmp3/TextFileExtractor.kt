@@ -31,8 +31,21 @@ internal object TextFileExtractor {
             val extracted = try {
                 initializePdf()
                 PDDocument.load(file).use { document ->
-                    val stripper = PDFTextStripper().apply { sortByPosition = true }
-                    stripper.getText(document)
+                    // L'extraction spatiale inverse souvent l'ordre des mots arabes :
+                    // les coordonnées X croissantes vont de gauche à droite alors que
+                    // l'ordre de lecture arabe est de droite à gauche. On utilise le
+                    // flux de contenu PDF uniquement lorsque le texte est à dominante arabe.
+                    val positionSortedText = PDFTextStripper().apply {
+                        sortByPosition = true
+                    }.getText(document)
+
+                    if (shouldUseContentStreamOrderForArabic(positionSortedText)) {
+                        PDFTextStripper().apply {
+                            sortByPosition = false
+                        }.getText(document)
+                    } else {
+                        positionSortedText
+                    }
                 }
             } catch (_: InvalidPasswordException) {
                 throw IOException("Le PDF est protégé par un mot de passe et ne peut pas être lu.")
@@ -62,6 +75,34 @@ internal object TextFileExtractor {
 
     internal fun normalizePdfText(text: String): String =
         Normalizer.normalize(text, Normalizer.Form.NFKC)
+
+    /**
+     * Selects the PDF content-stream order only for Arabic-dominant documents.
+     * Latin and other documents retain the existing spatially sorted extraction.
+     *
+     * Unicode normalization is applied before counting because PDFs may encode
+     * Arabic letters using Presentation Forms-A/B. Diacritics are not counted as
+     * letters, so fully vocalized Arabic remains correctly classified.
+     */
+    internal fun shouldUseContentStreamOrderForArabic(text: String): Boolean {
+        val normalized = normalizePdfText(text)
+        var letterCount = 0
+        var arabicLetterCount = 0
+        var offset = 0
+
+        while (offset < normalized.length) {
+            val codePoint = normalized.codePointAt(offset)
+            if (Character.isLetter(codePoint)) {
+                letterCount++
+                if (Character.UnicodeScript.of(codePoint) == Character.UnicodeScript.ARABIC) {
+                    arabicLetterCount++
+                }
+            }
+            offset += Character.charCount(codePoint)
+        }
+
+        return arabicLetterCount > 0 && arabicLetterCount * 2 >= letterCount
+    }
 
     private fun resolveFile(path: String): File {
         val trimmed = path.trim()
