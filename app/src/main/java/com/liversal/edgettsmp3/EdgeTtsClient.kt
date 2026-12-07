@@ -12,6 +12,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -32,25 +33,20 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
-/**
- * Client natif Microsoft Edge TTS basé sur OkHttp WebSocket.
- * Reproduit fidèlement le protocole edge-tts :
- * - Authentification Sec-MS-GEC (Windows FileTime arrondi à 5 min + SHA-256)
- * - Correction automatique du décalage d'horloge sur HTTP 403 via l'en-tête Date
- * - Échappement XML/SSML strict
- * - Extraction des trames audio MP3 24 kHz 48 kbps mono
- * - Synthèse parallèle (Semaphore(5)), timeout 45 s et jusqu'à 4 tentatives
- */
 class EdgeTtsClient(
-    private val httpClient: OkHttpClient = createDefaultOkHttpClient()
+    private val httpClient: OkHttpClient = createDefaultOkHttpClient(),
+    private val chromiumFullVersion: String = CHROMIUM_FULL_VERSION
 ) {
     private val clockSkewSeconds = AtomicLong(0L)
     private val secureRandom = SecureRandom()
 
-    /**
-     * Synthétise tous les sous-blocs en parallèle (max 5 connexions simultanées)
-     * et retourne les tampons MP3 dans leur ordre exact d'indexation.
-     */
+    private val chromiumMajorVersion: String = chromiumFullVersion.substringBefore(".")
+    private val secMsGecVersion: String = "1-$chromiumFullVersion"
+    private val userAgent: String =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/$chromiumMajorVersion.0.0.0 " +
+            "Safari/537.36 Edg/$chromiumMajorVersion.0.0.0"
+
     suspend fun synthesizeAll(
         chunks: List<LanguageSplitter.TtsChunk>,
         onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> }
@@ -60,12 +56,17 @@ class EdgeTtsClient(
         val semaphore = Semaphore(MAX_CONCURRENT_CONNECTIONS)
         val completedCounter = AtomicInteger(0)
         val total = chunks.size
+        val sessionMuid = generateRandomMuid()
 
         return coroutineScope {
             chunks.mapIndexed { index, chunk ->
                 async(Dispatchers.IO) {
+                    // Léger décalage au démarrage pour éviter une rafale de connexions à la même milliseconde
+                    if (index in 1 until MAX_CONCURRENT_CONNECTIONS) {
+                        delay(STAGGER_DELAY_MS * index)
+                    }
                     semaphore.withPermit {
-                        val audioBytes = synthesizeChunkWithRetries(chunk, index)
+                        val audioBytes = synthesizeChunkWithRetries(chunk, index, sessionMuid)
                         val done = completedCounter.incrementAndGet()
                         onProgress(done, total)
                         audioBytes
@@ -77,14 +78,15 @@ class EdgeTtsClient(
 
     private suspend fun synthesizeChunkWithRetries(
         chunk: LanguageSplitter.TtsChunk,
-        chunkIndex: Int
+        chunkIndex: Int,
+        sessionMuid: String
     ): ByteArray {
         var lastError: Throwable? = null
 
         for (attempt in 1..MAX_ATTEMPTS) {
             try {
                 val audioBytes = withTimeout(CHUNK_TIMEOUT_MS) {
-                    synthesizeSingleChunk(chunk)
+                    synthesizeSingleChunk(chunk, sessionMuid)
                 }
                 if (audioBytes.isEmpty()) {
                     throw IOException("Flux audio vide reçu pour le bloc ${chunkIndex + 1}.")
@@ -112,24 +114,31 @@ class EdgeTtsClient(
         )
     }
 
-    private suspend fun synthesizeSingleChunk(chunk: LanguageSplitter.TtsChunk): ByteArray {
+    private suspend fun synthesizeSingleChunk(
+        chunk: LanguageSplitter.TtsChunk,
+        sessionMuid: String
+    ): ByteArray {
         val connectionId = randomUuidNoDashes()
         val requestId = randomUuidNoDashes()
         val secMsGec = generateSecMsGec(
             utcEpochSeconds = System.currentTimeMillis() / 1000L,
             skewSeconds = clockSkewSeconds.get()
         )
-        val muid = generateRandomMuid()
-        val url = buildWebSocketUrl(secMsGec = secMsGec, connectionId = connectionId)
+        val url = buildWebSocketUrl(
+            secMsGec = secMsGec,
+            connectionId = connectionId,
+            secMsGecVersion = secMsGecVersion
+        )
 
         val request = Request.Builder()
             .url(url)
             .header("Pragma", "no-cache")
             .header("Cache-Control", "no-cache")
             .header("Origin", ORIGIN)
-            .header("User-Agent", USER_AGENT)
+            .header("User-Agent", userAgent)
+            .header("Accept-Encoding", "gzip, deflate, br, zstd")
             .header("Accept-Language", "en-US,en;q=0.9")
-            .header("Cookie", "muid=$muid")
+            .header("Cookie", "muid=$sessionMuid;")
             .build()
 
         val deferred = CompletableDeferred<ByteArray>()
@@ -138,7 +147,8 @@ class EdgeTtsClient(
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 try {
-                    val timestamp = formatEdgeTimestamp()
+                    val adjustedDate = Date(System.currentTimeMillis() + clockSkewSeconds.get() * 1000L)
+                    val timestamp = formatEdgeTimestamp(adjustedDate)
                     webSocket.send(buildSpeechConfigMessage(timestamp))
                     webSocket.send(
                         buildSsmlMessage(
@@ -202,14 +212,19 @@ class EdgeTtsClient(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 val statusCode = response?.code
+                val serverDate = response?.header("Date")
                 if (statusCode == 403) {
-                    val serverDate = response.header("Date")
                     adjustClockSkewFromHttpDate(serverDate)?.let { newSkew ->
                         clockSkewSeconds.set(newSkew)
                     }
                 }
+                val bodySnippet = runCatching {
+                    response?.body?.string()?.trim()?.take(180)
+                }.getOrNull().orEmpty()
+
                 val message = if (statusCode != null) {
-                    "Erreur HTTP $statusCode lors de la connexion Edge TTS : ${t.message ?: response.message}"
+                    "Erreur HTTP $statusCode (ver=$secMsGecVersion, date=${serverDate ?: "absente"}, skew=${clockSkewSeconds.get()}s) : ${t.message ?: response.message}" +
+                        if (bodySnippet.isNotEmpty()) " | body=$bodySnippet" else ""
                 } else {
                     "Erreur réseau WebSocket Edge TTS : ${t.message ?: t.javaClass.simpleName}"
                 }
@@ -242,6 +257,8 @@ class EdgeTtsClient(
 
     companion object {
         const val TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
+
+        // À aligner avec edge_tts.constants.CHROMIUM_FULL_VERSION si Microsoft retire cette version
         const val CHROMIUM_FULL_VERSION = "143.0.3650.75"
         const val CHROMIUM_MAJOR_VERSION = "143"
         const val SEC_MS_GEC_VERSION = "1-$CHROMIUM_FULL_VERSION"
@@ -255,7 +272,8 @@ class EdgeTtsClient(
         const val WSS_BASE_URL =
             "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1"
 
-        const val MAX_CONCURRENT_CONNECTIONS = 5
+        const val MAX_CONCURRENT_CONNECTIONS = 3
+        const val STAGGER_DELAY_MS = 250L
         const val CHUNK_TIMEOUT_MS = 45_000L
         const val MAX_ATTEMPTS = 4
         const val RETRY_BASE_DELAY_MS = 1_500L
@@ -266,6 +284,7 @@ class EdgeTtsClient(
 
         fun createDefaultOkHttpClient(): OkHttpClient {
             return OkHttpClient.Builder()
+                .protocols(listOf(Protocol.HTTP_1_1))
                 .connectTimeout(20, TimeUnit.SECONDS)
                 .readTimeout(45, TimeUnit.SECONDS)
                 .writeTimeout(20, TimeUnit.SECONDS)
@@ -274,12 +293,6 @@ class EdgeTtsClient(
                 .build()
         }
 
-        /**
-         * Calcule dynamiquement Sec-MS-GEC :
-         * horodatage UTC (+ décalage horloge) converti en ticks Windows FileTime (époque 1601),
-         * arrondi à la tranche inférieure de 5 minutes, concaténé au TRUSTED_CLIENT_TOKEN,
-         * puis haché en SHA-256 hexadécimal majuscule.
-         */
         fun generateSecMsGec(
             utcEpochSeconds: Long,
             skewSeconds: Long = 0L
@@ -297,10 +310,6 @@ class EdgeTtsClient(
             return hex.toString()
         }
 
-        /**
-         * Calcule le décalage d'horloge (en secondes) entre le serveur Microsoft (en-tête HTTP Date)
-         * et l'horloge locale du téléphone.
-         */
         fun adjustClockSkewFromHttpDate(
             dateHeader: String?,
             localEpochSeconds: Long = System.currentTimeMillis() / 1000L
@@ -323,21 +332,18 @@ class EdgeTtsClient(
             return serverEpochSeconds - localEpochSeconds
         }
 
-        fun buildWebSocketUrl(secMsGec: String, connectionId: String): String {
+        fun buildWebSocketUrl(
+            secMsGec: String,
+            connectionId: String,
+            secMsGecVersion: String = SEC_MS_GEC_VERSION
+        ): String {
             return "$WSS_BASE_URL" +
                 "?TrustedClientToken=$TRUSTED_CLIENT_TOKEN" +
+                "&ConnectionId=$connectionId" +
                 "&Sec-MS-GEC=$secMsGec" +
-                "&Sec-MS-GEC-Version=$SEC_MS_GEC_VERSION" +
-                "&ConnectionId=$connectionId"
+                "&Sec-MS-GEC-Version=$secMsGecVersion"
         }
 
-        /**
-         * Échappement XML/SSML strict :
-         * 1. Retire uniquement les caractères de contrôle XML 1.0 invalides
-         *    (0x00..0x08, 0x0B, 0x0C, 0x0E..0x1F) en conservant \n, \r et \t.
-         * 2. Échappe impérativement dans cet ordre : &, <, >, ", '.
-         * 3. Laisse les slashes / et antislashes \ intacts.
-         */
         fun escapeXmlForSsml(rawText: String): String {
             val cleaned = StringBuilder(rawText.length)
             for (ch in rawText) {
@@ -395,11 +401,6 @@ class EdgeTtsClient(
                 "</speak>"
         }
 
-        /**
-         * Extrait la charge utile MP3 d'une trame binaire WebSocket Edge TTS :
-         * lit la longueur d'en-tête sur les 2 premiers octets (big-endian),
-         * vérifie que l'en-tête contient Path:audio, et renvoie les octets suivants.
-         */
         fun extractAudioPayload(frame: ByteArray): ByteArray? {
             if (frame.size < 2) return null
             val headerLength = ((frame[0].toInt() and 0xFF) shl 8) or (frame[1].toInt() and 0xFF)
