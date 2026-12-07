@@ -1,12 +1,12 @@
 package com.liversal.edgettsmp3
 
-import android.net.Uri
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import java.io.File
 import java.io.IOException
 import java.text.Normalizer
+import java.net.URI
 
 /**
  * Extrait le texte de fichiers locaux UTF-8 ou PDF pour la synthèse vocale.
@@ -44,7 +44,7 @@ internal object TextFileExtractor {
             } catch (e: Exception) {
                 throw IOException("Erreur lors de l'extraction du texte PDF : ${e.message ?: e.javaClass.simpleName}", e)
             }
-            Normalizer.normalize(extracted, Normalizer.Form.NFKC)
+            normalizePdfText(extracted)
         } else {
             try {
                 file.readText(Charsets.UTF_8).removePrefix("\uFEFF")
@@ -59,12 +59,19 @@ internal object TextFileExtractor {
         return finalText
     }
 
+
+    internal fun normalizePdfText(text: String): String =
+        Normalizer.normalize(text, Normalizer.Form.NFKC)
+
     private fun resolveFile(path: String): File {
         val trimmed = path.trim()
         val localPath = if (trimmed.startsWith("file://", ignoreCase = true)) {
-            val parsed = Uri.parse(trimmed)
-            parsed.path?.takeIf { it.isNotBlank() }
-                ?: throw IOException("L'URI file:// ne contient pas de chemin local valide.")
+            try {
+                URI(trimmed).path?.takeIf { it.isNotBlank() }
+                    ?: throw IOException("L'URI file:// ne contient pas de chemin local valide.")
+            } catch (e: IllegalArgumentException) {
+                throw IOException("L'URI file:// n'est pas valide.", e)
+            }
         } else {
             trimmed
         }
