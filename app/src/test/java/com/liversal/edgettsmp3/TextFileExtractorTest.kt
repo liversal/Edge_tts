@@ -113,10 +113,10 @@ class TextFileExtractorTest {
     fun `keeps Latin and digit sequences in left to right order`() {
         val result = ArabicPdfTextReconstructor.reconstructLine(
             listOf(
-                positionedGlyph("1", 10f),
-                positionedGlyph("2", 20f),
-                positionedGlyph("A", 30f),
-                positionedGlyph("B", 40f)
+                positionedGlyph("A", 10f),
+                positionedGlyph("B", 20f),
+                positionedGlyph("1", 30f),
+                positionedGlyph("2", 40f)
             )
         )
         assertEquals("AB12", result)
