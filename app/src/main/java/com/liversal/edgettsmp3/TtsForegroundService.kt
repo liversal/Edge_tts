@@ -36,6 +36,7 @@ class TtsForegroundService : Service() {
 
     private data class ConversionJob(
         val text: String?,
+        val textFile: String?,
         val audioFile: String?,
         val voice: String?
     )
@@ -84,6 +85,7 @@ class TtsForegroundService : Service() {
 
         val job = ConversionJob(
             text = intent.getStringExtra(EXTRA_TEXT),
+            textFile = intent.getStringExtra(EXTRA_TEXT_FILE),
             audioFile = intent.getStringExtra(EXTRA_AUDIO_FILE),
             voice = intent.getStringExtra(EXTRA_VOICE) ?: DEFAULT_VOICE
         )
@@ -133,13 +135,23 @@ class TtsForegroundService : Service() {
     }
 
     private suspend fun processConversionJob(job: ConversionJob) {
-        val rawText = job.text
-        if (rawText.isNullOrBlank()) {
+        // processConversionJob est exécuté par le worker Dispatchers.IO :
+        // la lecture des fichiers ne bloque donc jamais le thread principal.
+        val rawText = try {
+            val sourceFilePath = job.textFile?.trim()?.takeIf { it.isNotEmpty() }
+            if (sourceFilePath != null) {
+                TextFileExtractor.extract(sourceFilePath, applicationContext)
+            } else {
+                job.text?.takeIf { it.isNotBlank() }
+                    ?: throw IOException("Aucun texte fourni : renseignez l'extra 'text' ou 'text_file'.")
+            }
+        } catch (t: Throwable) {
             sendResultBroadcast(
                 context = this,
                 success = false,
                 audioFile = "",
-                error = "Le paramètre 'text' est manquant ou vide."
+                error = t.message?.takeIf { it.isNotBlank() }
+                    ?: "Impossible de récupérer le texte à convertir (${t.javaClass.simpleName})."
             )
             return
         }
@@ -308,6 +320,7 @@ class TtsForegroundService : Service() {
         const val ACTION_RESULT = "com.liversal.edgettsmp3.ACTION_RESULT"
 
         const val EXTRA_TEXT = "text"
+        const val EXTRA_TEXT_FILE = "text_file"
         const val EXTRA_AUDIO_FILE = "audio_file"
         const val EXTRA_VOICE = "voice"
 
