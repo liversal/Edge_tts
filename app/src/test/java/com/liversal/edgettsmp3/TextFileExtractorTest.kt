@@ -46,6 +46,24 @@ class TextFileExtractorTest {
     }
 
     @Test
+    fun `uses PDF content stream order for Arabic dominant text`() {
+        val arabic = "فِي رَسْمٍ افْتِتَاحِيٍّ تَظْهَرُ فَتَاةٌ"
+        assertTrue(TextFileExtractor.shouldUseContentStreamOrderForArabic(arabic))
+    }
+
+    @Test
+    fun `keeps spatial order for Latin dominant text`() {
+        val latin = "This is a normal English paragraph with enough letters"
+        assertEquals(false, TextFileExtractor.shouldUseContentStreamOrderForArabic(latin))
+    }
+
+    @Test
+    fun `detects Arabic presentation forms before choosing PDF order`() {
+        val arabicPresentationForms = "\\uFEFB\\uFE8D\\uFE91\\uFEAE"
+        assertTrue(TextFileExtractor.shouldUseContentStreamOrderForArabic(arabicPresentationForms))
+    }
+
+    @Test
     fun `rejects empty text files`() {
         val file = Files.createTempFile("edge-tts-empty", ".txt").toFile()
         try {
