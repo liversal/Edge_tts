@@ -147,13 +147,15 @@ class TtsForegroundService : Service() {
                 job.text?.takeIf { it.isNotBlank() }
                     ?: throw IOException("Aucun texte fourni : renseignez l'extra 'text' ou 'text_file'.")
             }
-        } catch (t: Throwable) {
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
             sendResultBroadcast(
                 context = this,
                 success = false,
                 audioFile = "",
-                error = t.message?.takeIf { it.isNotBlank() }
-                    ?: "Impossible de récupérer le texte à convertir (${t.javaClass.simpleName})."
+                error = e.message?.takeIf { it.isNotBlank() }
+                    ?: "Impossible de récupérer le texte à convertir (${e.javaClass.simpleName})."
             )
             return
         }
