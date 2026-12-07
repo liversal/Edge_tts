@@ -20,6 +20,10 @@ class TtsCommandReceiver : BroadcastReceiver() {
             putExtra(TtsForegroundService.EXTRA_TEXT, intent.getStringExtra(TtsForegroundService.EXTRA_TEXT))
             putExtra(TtsForegroundService.EXTRA_TEXT_FILE, intent.getStringExtra(TtsForegroundService.EXTRA_TEXT_FILE))
             putExtra(
+                TtsForegroundService.EXTRA_EXTRACTED_TEXT_FILE,
+                intent.getStringExtra(TtsForegroundService.EXTRA_EXTRACTED_TEXT_FILE)
+            )
+            putExtra(
                 TtsForegroundService.EXTRA_AUDIO_FILE,
                 intent.getStringExtra(TtsForegroundService.EXTRA_AUDIO_FILE)
             )
