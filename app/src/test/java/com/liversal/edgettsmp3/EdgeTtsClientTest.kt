@@ -21,7 +21,6 @@ class EdgeTtsClientTest {
     }
 
     @Test
-        @Test
     fun `generateSecMsGec produces valid v2 token aligned to 5-minute windows`() {
         val t1 = EdgeTtsClient.generateSecMsGec(utcEpochSeconds = 1_700_000_100L) // floor to 1_700_000_100 % 300 == 0
         val t2 = EdgeTtsClient.generateSecMsGec(utcEpochSeconds = 1_700_000_399L) // same 5-minute window
