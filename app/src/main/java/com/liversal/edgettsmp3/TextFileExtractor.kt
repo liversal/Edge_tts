@@ -1,0 +1,91 @@
+package com.liversal.edgettsmp3
+
+import android.net.Uri
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
+import com.tom_roush.pdfbox.text.PDFTextStripper
+import java.io.File
+import java.io.IOException
+import java.text.Normalizer
+
+/**
+ * Extrait le texte de fichiers locaux UTF-8 ou PDF pour la synthèse vocale.
+ * Le callback initialise PDFBox uniquement lorsqu'un PDF doit être ouvert.
+ */
+internal object TextFileExtractor {
+
+    fun extract(path: String, initializePdf: () -> Unit = {}): String {
+        val file = resolveFile(path)
+        if (!file.exists()) {
+            throw IOException("Le fichier indiqué n'existe pas : ${file.absolutePath}")
+        }
+        if (!file.isFile) {
+            throw IOException("Le chemin indiqué ne désigne pas un fichier : ${file.absolutePath}")
+        }
+        if (!file.canRead()) {
+            throw IOException("Le fichier n'est pas lisible : ${file.absolutePath}")
+        }
+
+        val isPdf = file.extension.equals("pdf", ignoreCase = true) || hasPdfHeader(file)
+        val extracted = if (isPdf) {
+            try {
+                initializePdf()
+                PDDocument.load(file).use { document ->
+                    val stripper = PDFTextStripper().apply { sortByPosition = true }
+                    stripper.getText(document)
+                }
+            } catch (_: InvalidPasswordException) {
+                throw IOException("Le PDF est protégé par un mot de passe et ne peut pas être lu.")
+            } catch (e: IOException) {
+                throw IOException(
+                    "Impossible de lire le PDF : le fichier est corrompu, protégé ou illisible. Détail : ${e.message ?: "erreur inconnue"}",
+                    e
+                )
+            } catch (e: Exception) {
+                throw IOException("Erreur lors de l'extraction du texte PDF : ${e.message ?: e.javaClass.simpleName}", e)
+            }
+        } else {
+            try {
+                file.readText(Charsets.UTF_8).removePrefix("\uFEFF")
+            } catch (e: IOException) {
+                throw IOException("Impossible de lire le fichier texte : ${e.message ?: "erreur d'entrée/sortie"}", e)
+            }
+        }
+
+        val normalized = Normalizer.normalize(extracted, Normalizer.Form.NFKC)
+        if (normalized.isBlank()) {
+            throw IOException("Le fichier ne contient aucun texte exploitable")
+        }
+        return normalized
+    }
+
+    private fun resolveFile(path: String): File {
+        val trimmed = path.trim()
+        val localPath = if (trimmed.startsWith("file://", ignoreCase = true)) {
+            val parsed = Uri.parse(trimmed)
+            parsed.path?.takeIf { it.isNotBlank() }
+                ?: throw IOException("L'URI file:// ne contient pas de chemin local valide.")
+        } else {
+            trimmed
+        }
+        return File(localPath)
+    }
+
+    private fun hasPdfHeader(file: File): Boolean {
+        return try {
+            file.inputStream().buffered().use { input ->
+                val expected = byteArrayOf(0x25, 0x50, 0x44, 0x46, 0x2D) // %PDF-
+                val actual = ByteArray(expected.size)
+                var offset = 0
+                while (offset < actual.size) {
+                    val count = input.read(actual, offset, actual.size - offset)
+                    if (count < 0) return@use false
+                    offset += count
+                }
+                actual.contentEquals(expected)
+            }
+        } catch (e: IOException) {
+            throw IOException("Impossible de lire le fichier : ${e.message ?: "erreur d'entrée/sortie"}", e)
+        }
+    }
+}
