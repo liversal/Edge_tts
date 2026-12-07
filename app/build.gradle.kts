@@ -122,6 +122,7 @@ dependencies {
   implementation(libs.mlkit.language.id)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
+  implementation("com.tom-roush:pdfbox-android:2.0.27.0")
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   // testImplementation(libs.androidx.compose.ui.test.junit4)
