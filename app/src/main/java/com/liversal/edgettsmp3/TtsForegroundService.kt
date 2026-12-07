@@ -367,18 +367,17 @@ internal object Mp3FileWriter {
         try {
             // Les deux blocs use garantissent la fermeture des flux avant le renommage.
             FileOutputStream(tempFile).use { fos ->
-                BufferedOutputStream(fos, 32 * 1024).use { bos ->
-                    for (part in audioParts) {
-                        bos.write(part)
-                    }
-                    bos.flush()
+                val bos = BufferedOutputStream(fos, 32 * 1024)
+                for (part in audioParts) {
+                    bos.write(part)
+                }
+                bos.flush()
 
-                    try {
-                        fos.fd.sync()
-                    } catch (_: SyncFailedException) {
-                        // FUSE sur /storage/emulated/0 peut refuser fsync().
-                        // Ne pas faire échouer une synthèse dont les données sont flushées.
-                    }
+                try {
+                    fos.fd.sync()
+                } catch (_: SyncFailedException) {
+                    // FUSE sur /storage/emulated/0 peut refuser fsync().
+                    // Ne pas faire échouer une synthèse dont les données sont flushées.
                 }
             }
 
