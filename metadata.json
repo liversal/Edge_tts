@@ -1,0 +1,6 @@
+{
+  "name": "Edge TTS MP3",
+  "description": "Application Android headless pilotée par MacroDroid pour convertir du texte multilingue (arabe, français, anglais) en MP3 via Microsoft Edge TTS.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

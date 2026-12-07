@@ -1,0 +1,63 @@
+name: Build & Release Signed APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode release keystore
+        run: |
+          echo "${{ secrets.SIGNING_KEY }}" | tr -d '\n\r ' | base64 --decode > app/release.jks
+
+      - name: Build signed release APK
+        env:
+          SIGNING_STORE_FILE: release.jks
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk Edge-TTS-MP3-release.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Edge-TTS-MP3-release
+          path: Edge-TTS-MP3-release.apk
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Edge TTS MP3 (Latest Release)
+          body: |
+            APK de release signé généré automatiquement depuis la branche `main`.
+            Téléchargez et installez `Edge-TTS-MP3-release.apk` directement sur votre appareil Android.
+          make_latest: true
+          files: Edge-TTS-MP3-release.apk
+
+      - name: Clean up release keystore
+        if: always()
+        run: rm -f app/release.jks
