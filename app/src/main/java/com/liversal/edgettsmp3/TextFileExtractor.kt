@@ -31,25 +31,8 @@ internal object TextFileExtractor {
             val extracted = try {
                 initializePdf()
                 PDDocument.load(file).use { document ->
-                    // L'extraction spatiale inverse souvent l'ordre des mots arabes :
-                    // les coordonnées X croissantes vont de gauche à droite alors que
-                    // l'ordre de lecture arabe est de droite à gauche. On utilise le
-                    // flux de contenu PDF uniquement lorsque le texte est à dominante arabe.
-                    val positionSortedText = PDFTextStripper().apply {
-                        sortByPosition = true
-                    }.getText(document)
-
-                    if (shouldUseContentStreamOrderForArabic(positionSortedText)) {
-                        // Pour l'arabe, reconstruire les lignes depuis les coordonnées
-                        // de chaque glyphe. Le flux de contenu et le tri standard de
-                        // PDFTextStripper ne préservent pas l'ordre de lecture de ce PDF.
-                        val stripper = ArabicPdfTextStripper()
-                        val arabicText = stripper.getText(document)
-                        writeGlyphDiagnostics(file, stripper.diagnosticReport())
-                        arabicText
-                    } else {
-                        positionSortedText
-                    }
+                    val stripper = PDFTextStripper().apply { sortByPosition = true }
+                    stripper.getText(document)
                 }
             } catch (_: InvalidPasswordException) {
                 throw IOException("Le PDF est protégé par un mot de passe et ne peut pas être lu.")
@@ -76,50 +59,9 @@ internal object TextFileExtractor {
         return finalText
     }
 
-    /**
-     * Écrit à côté du PDF la liste des glyphes arabes non résolus (page, police,
-     * codes, GID, voisins). Best effort : toute erreur d'écriture est ignorée.
-     */
-    private fun writeGlyphDiagnostics(pdf: File, report: String) {
-        if (report.isBlank()) return
-        try {
-            val target = File(pdf.parentFile, pdf.nameWithoutExtension + "_glyphes_diagnostic.txt")
-            target.writeText(report, Charsets.UTF_8)
-        } catch (_: Exception) {
-            // Ne jamais faire échouer l'extraction pour un fichier de diagnostic.
-        }
-    }
 
     internal fun normalizePdfText(text: String): String =
         Normalizer.normalize(text, Normalizer.Form.NFKC)
-
-    /**
-     * Selects the PDF content-stream order only for Arabic-dominant documents.
-     * Latin and other documents retain the existing spatially sorted extraction.
-     *
-     * Unicode normalization is applied before counting because PDFs may encode
-     * Arabic letters using Presentation Forms-A/B. Diacritics are not counted as
-     * letters, so fully vocalized Arabic remains correctly classified.
-     */
-    internal fun shouldUseContentStreamOrderForArabic(text: String): Boolean {
-        val normalized = normalizePdfText(text)
-        var letterCount = 0
-        var arabicLetterCount = 0
-        var offset = 0
-
-        while (offset < normalized.length) {
-            val codePoint = normalized.codePointAt(offset)
-            if (Character.isLetter(codePoint)) {
-                letterCount++
-                if (Character.UnicodeScript.of(codePoint) == Character.UnicodeScript.ARABIC) {
-                    arabicLetterCount++
-                }
-            }
-            offset += Character.charCount(codePoint)
-        }
-
-        return arabicLetterCount > 0 && arabicLetterCount * 2 >= letterCount
-    }
 
     private fun resolveFile(path: String): File {
         val trimmed = path.trim()

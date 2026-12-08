@@ -1,7 +1,6 @@
 package com.liversal.edgettsmp3
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -47,24 +46,6 @@ class TextFileExtractorTest {
     }
 
     @Test
-    fun `uses PDF content stream order for Arabic dominant text`() {
-        val arabic = "فِي رَسْمٍ افْتِتَاحِيٍّ تَظْهَرُ فَتَاةٌ"
-        assertTrue(TextFileExtractor.shouldUseContentStreamOrderForArabic(arabic))
-    }
-
-    @Test
-    fun `keeps spatial order for Latin dominant text`() {
-        val latin = "This is a normal English paragraph with enough letters"
-        assertEquals(false, TextFileExtractor.shouldUseContentStreamOrderForArabic(latin))
-    }
-
-    @Test
-    fun `detects Arabic presentation forms before choosing PDF order`() {
-        val arabicPresentationForms = "\uFEFB\uFE8D\uFE91\uFEAE"
-        assertTrue(TextFileExtractor.shouldUseContentStreamOrderForArabic(arabicPresentationForms))
-    }
-
-    @Test
     fun `rejects empty text files`() {
         val file = Files.createTempFile("edge-tts-empty", ".txt").toFile()
         try {
@@ -80,59 +61,4 @@ class TextFileExtractorTest {
             file.delete()
         }
     }
-    private fun positionedGlyph(
-        text: String,
-        x: Float,
-        y: Float = 10f,
-        width: Float = 5f,
-        spaceWidth: Float = 4f
-    ) = PositionedPdfGlyph(text, x, y, width, spaceWidth, 12f)
-
-    @Test
-    fun `rebuilds Arabic text from right to left`() {
-        val result = ArabicPdfTextReconstructor.reconstructLine(
-            listOf(positionedGlyph("م", 10f), positionedGlyph("س", 20f), positionedGlyph("ر", 30f))
-        )
-        assertEquals("رسم", result)
-    }
-
-    @Test
-    fun `keeps real spaces and removes null characters`() {
-        val result = ArabicPdfTextReconstructor.reconstructLine(
-            listOf(
-                positionedGlyph("ب", 10f),
-                positionedGlyph(" ", 15f, width = 4f),
-                positionedGlyph("م", 25f),
-                positionedGlyph("\u0000", 30f)
-            )
-        )
-        assertEquals("م ب", result)
-        assertFalse(result.contains('\u0000'))
-    }
-
-    @Test
-    fun `keeps Latin and digit sequences in left to right order`() {
-        val result = ArabicPdfTextReconstructor.reconstructLine(
-            listOf(
-                positionedGlyph("A", 10f),
-                positionedGlyph("B", 20f),
-                positionedGlyph("1", 30f),
-                positionedGlyph("2", 40f)
-            )
-        )
-        assertEquals("AB12", result)
-    }
-
-    @Test
-    fun `sorts reconstructed lines from top to bottom`() {
-        val result = ArabicPdfTextReconstructor.reconstruct(
-            listOf(
-                positionedGlyph("ب", 10f, y = 30f),
-                positionedGlyph("ا", 20f, y = 10f)
-            )
-        )
-        assertTrue(result.startsWith("ا"))
-        assertTrue(result.endsWith("ب"))
-    }
-
 }
