@@ -57,15 +57,18 @@ class ArabicPdfTextReconstructorTest {
         text: String,
         x: Float,
         y: Float = 10f,
-        width: Float = 5f
+        width: Float = 5f,
+        streamIndex: Int = 0
     ) = PositionedPdfGlyph(
         text = text,
         x = x,
         y = y,
         width = width,
         expectedSpaceWidth = 4f,
-        fontSize = 18f
+        fontSize = 18f,
+        streamIndex = streamIndex
     )
+
     @Test
     fun `attaches detached Arabic diacritics to the nearest base letter`() {
         val glyphs = listOf(
@@ -76,6 +79,28 @@ class ArabicPdfTextReconstructorTest {
         )
 
         assertEquals("تِبَ", ArabicPdfTextReconstructor.reconstructLine(glyphs))
+    }
+
+    @Test
+    fun `attaches a diacritic to the following glyph in visual stream order`() {
+        val glyphs = listOf(
+            glyph("ت", 17f, width = 6f, streamIndex = 0),
+            glyph("َ", 10.2f, width = 0f, streamIndex = 1),
+            glyph("ب", 10f, width = 6f, streamIndex = 2)
+        )
+
+        assertEquals("تبَ", ArabicPdfTextReconstructor.reconstructLine(glyphs))
+    }
+
+    @Test
+    fun `drops duplicated identical diacritics on the same base`() {
+        val glyphs = listOf(
+            glyph("ب", 10f, width = 6f, streamIndex = 0),
+            glyph("َ", 9.5f, width = 0f, streamIndex = 1),
+            glyph("َ", 10f, width = 0f, streamIndex = 2)
+        )
+
+        assertEquals("بَ", ArabicPdfTextReconstructor.reconstructLine(glyphs))
     }
 
     @Test

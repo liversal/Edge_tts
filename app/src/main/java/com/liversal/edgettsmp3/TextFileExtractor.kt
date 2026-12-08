@@ -43,7 +43,10 @@ internal object TextFileExtractor {
                         // Pour l'arabe, reconstruire les lignes depuis les coordonnées
                         // de chaque glyphe. Le flux de contenu et le tri standard de
                         // PDFTextStripper ne préservent pas l'ordre de lecture de ce PDF.
-                        ArabicPdfTextStripper().getText(document)
+                        val stripper = ArabicPdfTextStripper()
+                        val arabicText = stripper.getText(document)
+                        writeGlyphDiagnostics(file, stripper.diagnosticReport())
+                        arabicText
                     } else {
                         positionSortedText
                     }
@@ -73,6 +76,19 @@ internal object TextFileExtractor {
         return finalText
     }
 
+    /**
+     * Écrit à côté du PDF la liste des glyphes arabes non résolus (page, police,
+     * codes, GID, voisins). Best effort : toute erreur d'écriture est ignorée.
+     */
+    private fun writeGlyphDiagnostics(pdf: File, report: String) {
+        if (report.isBlank()) return
+        try {
+            val target = File(pdf.parentFile, pdf.nameWithoutExtension + "_glyphes_diagnostic.txt")
+            target.writeText(report, Charsets.UTF_8)
+        } catch (_: Exception) {
+            // Ne jamais faire échouer l'extraction pour un fichier de diagnostic.
+        }
+    }
 
     internal fun normalizePdfText(text: String): String =
         Normalizer.normalize(text, Normalizer.Form.NFKC)
