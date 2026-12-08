@@ -150,9 +150,9 @@ internal object ArabicGsubUnicodeResolver {
                 codePoint in 0xFE70..0xFEFF
 
             val type = Character.getType(codePoint)
-            val isCombiningMark = type == Character.NON_SPACING_MARK ||
-                type == Character.COMBINING_SPACING_MARK ||
-                type == Character.ENCLOSING_MARK
+            val isCombiningMark = type == Character.NON_SPACING_MARK.toInt() ||
+                type == Character.COMBINING_SPACING_MARK.toInt() ||
+                type == Character.ENCLOSING_MARK.toInt()
 
             if (!isArabicRange && !isCombiningMark) return null
             if (isArabicRange) containsArabic = true
