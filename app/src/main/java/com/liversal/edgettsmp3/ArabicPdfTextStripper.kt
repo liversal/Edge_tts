@@ -1,5 +1,8 @@
 package com.liversal.edgettsmp3
 
+import com.tom_roush.pdfbox.pdmodel.font.PDCIDFontType2
+import com.tom_roush.pdfbox.pdmodel.font.PDType0Font
+import com.tom_roush.pdfbox.pdmodel.font.PDFont
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
 import java.io.IOException
@@ -32,24 +35,89 @@ internal class ArabicPdfTextStripper : PDFTextStripper() {
     }
 
     private fun TextPosition.toPositionedGlyph(): PositionedPdfGlyph? {
-        val text = getUnicode()
-            ?.filter { character ->
-                character != '\u0000' &&
-                    (character == '\t' || character == '\n' || character == '\r' ||
-                        !Character.isISOControl(character))
-            }
-            .orEmpty()
+        // Ne jamais supprimer silencieusement un glyphe non mappé. Certains PDF
+        // donnent U+0000 dans ToUnicode alors que le glyphe est présent dans la
+        // police TrueType incorporée ; on tente alors la correspondance GID -> Unicode.
+        val rawText = getUnicode().orEmpty()
+        val recoveredText = if (rawText.isEmpty() || rawText.contains('\u0000')) {
+            recoverUnicodeFromFont(getFont(), getCharacterCodes()) ?: rawText
+        } else {
+            rawText
+        }
 
-        if (text.isEmpty()) return null
+        val text = recoveredText.filter { character ->
+            character != '\u0000' &&
+                (character == '\t' || character == '\n' || character == '\r' ||
+                    !Character.isISOControl(character))
+        }
+
+        // Si le glyphe reste sans correspondance Unicode, conserver un marqueur
+        // visible plutôt que de faire disparaître un caractère sans diagnostic.
+        val safeText = text.ifEmpty {
+            if (rawText.isNotEmpty() || getCharacterCodes().isNotEmpty()) "\uFFFD" else ""
+        }
+        if (safeText.isEmpty()) return null
 
         return PositionedPdfGlyph(
-            text = text,
+            text = safeText,
             x = getX(),
             y = getY(),
             width = abs(getWidth()),
             expectedSpaceWidth = abs(getWidthOfSpace()),
             fontSize = abs(getFontSize())
         )
+    }
+
+    /**
+     * PDFBox Android peut recevoir un U+0000 depuis le ToUnicode CMap même si
+     * le glyphe existe dans la police TrueType incorporée. Pour les polices
+     * composites Type0/CIDFontType2, on inverse alors le cmap Unicode de la TTF.
+     */
+    private fun recoverUnicodeFromFont(font: PDFont?, characterCodes: IntArray?): String? {
+        if (font == null || characterCodes.isNullOrEmpty()) return null
+
+        val recovered = StringBuilder()
+        for (code in characterCodes) {
+            val direct = try {
+                font.toUnicode(code)
+            } catch (_: Exception) {
+                null
+            }
+
+            val mapped = direct?.takeIf { value ->
+                value.isNotEmpty() && value.none { it == '\u0000' || Character.isISOControl(it) }
+            } ?: recoverFromEmbeddedTrueType(font, code)
+
+            recovered.append(mapped ?: "\uFFFD")
+        }
+        return recovered.takeIf { it.isNotEmpty() }?.toString()
+    }
+
+    private fun recoverFromEmbeddedTrueType(font: PDFont, code: Int): String? {
+        val type0Font = font as? PDType0Font ?: return null
+        val descendant = type0Font.descendantFont as? PDCIDFontType2 ?: return null
+        val trueTypeFont = descendant.trueTypeFont ?: return null
+
+        return try {
+            val glyphId = descendant.codeToGID(code)
+            val unicodeCandidates = trueTypeFont.getUnicodeCmapLookup(false)
+                ?.getCharCodes(glyphId)
+                ?: return null
+
+            val codePoint = unicodeCandidates.firstOrNull { candidate ->
+                Character.isValidCodePoint(candidate) &&
+                    candidate != 0 &&
+                    Character.UnicodeScript.of(candidate) == Character.UnicodeScript.ARABIC
+            } ?: unicodeCandidates.firstOrNull { candidate ->
+                Character.isValidCodePoint(candidate) &&
+                    candidate != 0 &&
+                    !Character.isISOControl(candidate)
+            } ?: return null
+
+            String(Character.toChars(codePoint))
+        } catch (_: Exception) {
+            null
+        }
     }
 }
 
@@ -142,6 +210,23 @@ internal object ArabicPdfTextReconstructor {
         val physicalOrder = glyphs
             .sortedWith(compareByDescending<PositionedPdfGlyph> { it.x }.thenBy { it.y })
 
+        // Les PDF peuvent positionner les harakat comme des TextPosition distincts.
+        // On les rattache à la lettre arabe la plus proche avant de réordonner les
+        // glyphes ; un signe ne doit jamais être inversé comme s'il était une lettre.
+        val marksByBase = mutableMapOf<Int, MutableList<String>>()
+        val attachedMarks = BooleanArray(physicalOrder.size)
+
+        for (markIndex in physicalOrder.indices) {
+            val markText = cleanGlyphText(physicalOrder[markIndex].text)
+            if (!isCombiningMarksOnly(markText)) continue
+
+            val baseIndex = findNearestArabicBase(markIndex, physicalOrder)
+            if (baseIndex != null) {
+                marksByBase.getOrPut(baseIndex) { mutableListOf() }.add(markText)
+                attachedMarks[markIndex] = true
+            }
+        }
+
         val result = StringBuilder()
         val leftToRightRun = mutableListOf<String>()
 
@@ -152,15 +237,16 @@ internal object ArabicPdfTextReconstructor {
             leftToRightRun.clear()
         }
 
-        for (glyph in physicalOrder) {
+        for (index in physicalOrder.indices) {
+            if (attachedMarks[index]) continue
+
+            val glyph = physicalOrder[index]
             val cleaned = cleanGlyphText(glyph.text)
             if (cleaned.isEmpty()) continue
 
             if (cleaned.all { it.isWhitespace() }) {
                 // Une séquence latine peut contenir plusieurs mots (ex. "ABC 12").
-                // Comme les glyphes ont été parcourus de droite à gauche, l'espace
-                // doit rester dans le même tampon pour inverser toute la séquence
-                // d'un seul bloc au moment de rencontrer le texte arabe suivant.
+                // L'espace reste dans le même tampon pour inverser toute la séquence.
                 if (isMeaningfulSpace(glyph)) {
                     if (leftToRightRun.isNotEmpty()) {
                         if (leftToRightRun.lastOrNull() != " ") {
@@ -173,11 +259,16 @@ internal object ArabicPdfTextReconstructor {
                 continue
             }
 
-            when (directionOf(cleaned)) {
-                Direction.LTR -> leftToRightRun += cleaned
+            val decorated = buildString {
+                append(cleaned)
+                marksByBase[index]?.forEach { mark -> append(mark) }
+            }
+
+            when (directionOf(decorated)) {
+                Direction.LTR -> leftToRightRun += decorated
                 Direction.RTL, Direction.NEUTRAL -> {
                     flushLeftToRightRun()
-                    result.append(cleaned)
+                    result.append(decorated)
                 }
             }
         }
@@ -185,6 +276,64 @@ internal object ArabicPdfTextReconstructor {
         flushLeftToRightRun()
         return result.toString().replace(Regex(" {2,}"), " ").trim()
     }
+
+    private fun findNearestArabicBase(
+        markIndex: Int,
+        glyphs: List<PositionedPdfGlyph>
+    ): Int? {
+        val mark = glyphs[markIndex]
+        val markX = mark.x
+        val candidates = glyphs.indices
+            .asSequence()
+            .filter { it != markIndex }
+            .filter { index -> containsArabicLetter(cleanGlyphText(glyphs[index].text)) }
+            .filter { index -> !hasMeaningfulSpaceBetween(markX, glyphs[index].x, glyphs) }
+            .map { index ->
+                val base = glyphs[index]
+                // Dans une ligne arabe, TextPosition.x correspond à l'origine du
+                // glyphe côté droit ; son centre est donc x - largeur/2.
+                val baseCenter = base.x - (base.width / 2f)
+                val horizontalDistance = abs(markX - baseCenter)
+                val verticalDistance = abs(mark.y - base.y)
+                val score = horizontalDistance + verticalDistance * 0.8f
+                Triple(index, score, max(mark.fontSize, base.fontSize))
+            }
+            .filter { (_, score, fontSize) -> score <= max(6f, fontSize * 0.85f) }
+
+        return candidates.minByOrNull { it.second }?.first
+    }
+
+    private fun hasMeaningfulSpaceBetween(
+        firstX: Float,
+        secondX: Float,
+        glyphs: List<PositionedPdfGlyph>
+    ): Boolean {
+        val lower = min(firstX, secondX)
+        val upper = max(firstX, secondX)
+        return glyphs.any { candidate ->
+            val text = cleanGlyphText(candidate.text)
+            text.isNotEmpty() &&
+                text.all { it.isWhitespace() } &&
+                isMeaningfulSpace(candidate) &&
+                candidate.x > lower && candidate.x < upper
+        }
+    }
+
+    private fun containsArabicLetter(value: String): Boolean =
+        value.any { character ->
+            Character.isLetter(character) &&
+                Character.UnicodeScript.of(character.code) == Character.UnicodeScript.ARABIC
+        }
+
+    private fun isCombiningMarksOnly(value: String): Boolean =
+        value.isNotEmpty() && value.all { character ->
+            when (Character.getType(character)) {
+                Character.NON_SPACING_MARK,
+                Character.COMBINING_SPACING_MARK,
+                Character.ENCLOSING_MARK -> true
+                else -> false
+            }
+        }
 
     private fun cleanGlyphText(value: String): String = buildString {
         for (character in value) {
@@ -220,5 +369,7 @@ internal object ArabicPdfTextReconstructor {
     }
 
     private fun lineTolerance(fontSize: Float): Float =
-        max(2.5f, min(max(fontSize, 10f) * 0.18f, 4.5f))
+        // Tolérance élargie pour inclure les signes suscrits/souscrits dans la
+        // même ligne que leur lettre, sans fusionner deux lignes de texte voisines.
+        max(4f, min(max(fontSize, 12f) * 0.4f, 10f))
 }
