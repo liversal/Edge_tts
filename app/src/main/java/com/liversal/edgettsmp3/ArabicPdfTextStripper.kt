@@ -74,10 +74,12 @@ internal class ArabicPdfTextStripper : PDFTextStripper() {
      * composites Type0/CIDFontType2, on inverse alors le cmap Unicode de la TTF.
      */
     private fun recoverUnicodeFromFont(font: PDFont?, characterCodes: IntArray?): String? {
-        if (font == null || characterCodes.isNullOrEmpty()) return null
+        if (font == null || characterCodes == null || characterCodes.size == 0) return null
 
+        // Copie locale non nullable pour la boucle (compatibilité Kotlin/JVM du projet).
+        val codes = characterCodes
         val recovered = StringBuilder()
-        for (code in characterCodes) {
+        for (code in codes) {
             val direct = try {
                 font.toUnicode(code)
             } catch (_: Exception) {
@@ -328,9 +330,9 @@ internal object ArabicPdfTextReconstructor {
     private fun isCombiningMarksOnly(value: String): Boolean =
         value.isNotEmpty() && value.all { character ->
             when (Character.getType(character)) {
-                Character.NON_SPACING_MARK,
-                Character.COMBINING_SPACING_MARK,
-                Character.ENCLOSING_MARK -> true
+                Character.NON_SPACING_MARK.toInt(),
+                Character.COMBINING_SPACING_MARK.toInt(),
+                Character.ENCLOSING_MARK.toInt() -> true
                 else -> false
             }
         }
