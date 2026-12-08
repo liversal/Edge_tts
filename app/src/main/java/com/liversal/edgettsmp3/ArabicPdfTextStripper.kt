@@ -6,6 +6,7 @@ import com.tom_roush.pdfbox.pdmodel.font.PDFont
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
 import java.io.IOException
+import java.util.IdentityHashMap
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -13,19 +14,28 @@ import kotlin.math.min
 /**
  * PDFTextStripper qui reconstruit les lignes arabes depuis les positions réelles
  * des glyphes, sans appliquer le tri de mots ni la correction bidi par mot.
+ *
+ * Les glyphes restés sans correspondance Unicode sont décrits dans
+ * [diagnosticReport] (page, police, codes, GID, voisins).
  */
 internal class ArabicPdfTextStripper : PDFTextStripper() {
+
+    private val diagnostics = StringBuilder()
 
     init {
         sortByPosition = false
         setShouldSeparateByBeads(false)
     }
 
+    fun diagnosticReport(): String = diagnostics.toString()
+
     @Throws(IOException::class)
     override fun writePage() {
         val glyphs = getCharactersByArticle()
             .flatMap { article -> article }
-            .mapNotNull { position -> position.toPositionedGlyph() }
+            .mapIndexedNotNull { index, position -> position.toPositionedGlyph(index) }
+
+        recordDiagnostics(glyphs)
 
         val reconstructed = ArabicPdfTextReconstructor.reconstruct(glyphs)
         if (reconstructed.isNotBlank()) {
@@ -34,10 +44,26 @@ internal class ArabicPdfTextStripper : PDFTextStripper() {
         }
     }
 
-    private fun TextPosition.toPositionedGlyph(): PositionedPdfGlyph? {
-        // Ne jamais supprimer silencieusement un glyphe non mappé. Certains PDF
-        // donnent U+0000 dans ToUnicode alors que le glyphe est présent dans la
-        // police TrueType incorporée ; on tente alors la correspondance GID -> Unicode.
+    private fun recordDiagnostics(glyphs: List<PositionedPdfGlyph>) {
+        for (index in glyphs.indices) {
+            val glyph = glyphs[index]
+            if (!glyph.text.contains('\uFFFD')) continue
+            diagnostics.append("page=").append(getCurrentPageNo())
+                .append(" stream=").append(glyph.streamIndex)
+                .append(" x=").append(glyph.x)
+                .append(" y=").append(glyph.y)
+                .append(" w=").append(glyph.width)
+                .append(' ').append(glyph.debug)
+                .append(" prev=").append(codePointsOf(glyphs.getOrNull(index - 1)?.text.orEmpty()))
+                .append(" next=").append(codePointsOf(glyphs.getOrNull(index + 1)?.text.orEmpty()))
+                .append('\n')
+        }
+    }
+
+    private fun codePointsOf(value: String): String =
+        if (value.isEmpty()) "-" else value.map { "U+%04X".format(it.code) }.joinToString(" ")
+
+    private fun TextPosition.toPositionedGlyph(streamIndex: Int): PositionedPdfGlyph? {
         val rawText = getUnicode().orEmpty()
         val recoveredText = if (rawText.isEmpty() || rawText.contains('\u0000')) {
             recoverUnicodeFromFont(getFont(), getCharacterCodes()) ?: rawText
@@ -51,11 +77,9 @@ internal class ArabicPdfTextStripper : PDFTextStripper() {
                     !Character.isISOControl(character))
         }
 
-        // Si le glyphe reste sans correspondance Unicode, conserver un marqueur
-        // visible plutôt que de faire disparaître un caractère sans diagnostic.
-        val safeText = text.ifEmpty {
-            if (rawText.isNotEmpty() || getCharacterCodes().isNotEmpty()) "\uFFFD" else ""
-        }
+        val unresolved = text.isEmpty() &&
+            (rawText.isNotEmpty() || getCharacterCodes().orEmpty().isNotEmpty())
+        val safeText = if (unresolved) "\uFFFD" else text
         if (safeText.isEmpty()) return null
 
         return PositionedPdfGlyph(
@@ -64,19 +88,30 @@ internal class ArabicPdfTextStripper : PDFTextStripper() {
             y = getY(),
             width = abs(getWidth()),
             expectedSpaceWidth = abs(getWidthOfSpace()),
-            fontSize = abs(getFontSize())
+            fontSize = abs(getFontSize()),
+            streamIndex = streamIndex,
+            debug = if (text.contains('\uFFFD') || unresolved) describeGlyph(rawText) else ""
         )
     }
 
-    /**
-     * PDFBox Android peut recevoir un U+0000 depuis le ToUnicode CMap même si
-     * le glyphe existe dans la police TrueType incorporée. Pour les polices
-     * composites Type0/CIDFontType2, on inverse alors le cmap Unicode de la TTF.
-     */
+    private fun TextPosition.describeGlyph(rawText: String): String {
+        val font = getFont()
+        val codes = getCharacterCodes().orEmpty()
+        val gids = try {
+            val descendant = (font as? PDType0Font)?.descendantFont as? PDCIDFontType2
+            codes.map { code -> descendant?.codeToGID(code) ?: -1 }
+        } catch (_: Exception) {
+            emptyList()
+        }
+        return "font=" + (font?.name ?: "?") +
+            " codes=" + codes.joinToString(",") +
+            " gid=" + gids.joinToString(",") +
+            " raw=" + codePointsOf(rawText)
+    }
+
     private fun recoverUnicodeFromFont(font: PDFont?, characterCodes: IntArray?): String? {
         if (font == null || characterCodes == null || characterCodes.size == 0) return null
 
-        // Copie locale non nullable pour la boucle (compatibilité Kotlin/JVM du projet).
         val codes = characterCodes
         val recovered = StringBuilder()
         for (code in codes) {
@@ -103,9 +138,6 @@ internal class ArabicPdfTextStripper : PDFTextStripper() {
         return try {
             val glyphId = descendant.codeToGID(code)
 
-            // Première tentative : remonter les substitutions OpenType (GSUB).
-            // C'est nécessaire pour les formes arabes contextuelles et ligatures
-            // qui n'ont pas d'entrée directe dans le cmap Unicode de la police.
             ArabicGsubUnicodeResolver.resolve(trueTypeFont, glyphId)
                 ?: run {
                     val unicodeCandidates = trueTypeFont.getUnicodeCmapLookup(false)
@@ -121,7 +153,6 @@ internal class ArabicPdfTextStripper : PDFTextStripper() {
                         .map { candidate -> String(Character.toChars(candidate)) }
                         .distinct()
 
-                    // Ne jamais choisir arbitrairement parmi plusieurs caractères.
                     candidates.singleOrNull()
                 }
         } catch (_: Exception) {
@@ -130,24 +161,22 @@ internal class ArabicPdfTextStripper : PDFTextStripper() {
     }
 }
 
-/** Caractère (ou séquence Unicode d'un glyphe) et coordonnées PDF normalisées. */
+/**
+ * Caractère (ou séquence Unicode d'un glyphe) et coordonnées PDF normalisées.
+ * [streamIndex] = position dans le flux de contenu de la page ;
+ * [debug] n'est renseigné que pour les glyphes non résolus.
+ */
 internal data class PositionedPdfGlyph(
     val text: String,
     val x: Float,
     val y: Float,
     val width: Float,
     val expectedSpaceWidth: Float,
-    val fontSize: Float
+    val fontSize: Float,
+    val streamIndex: Int = 0,
+    val debug: String = ""
 )
 
-/**
- * Reconstruction des lignes depuis les positions physiques :
- * - lignes de haut en bas ;
- * - glyphes arabes de droite à gauche ;
- * - séquences latines et numériques de gauche à droite ;
- * - espaces de mise en page trop étroits ignorés ;
- * - caractères NUL et contrôles supprimés.
- */
 internal object ArabicPdfTextReconstructor {
 
     private data class TextLine(
@@ -219,21 +248,35 @@ internal object ArabicPdfTextReconstructor {
         val physicalOrder = glyphs
             .sortedWith(compareByDescending<PositionedPdfGlyph> { it.x }.thenBy { it.y })
 
-        // Les PDF peuvent positionner les harakat comme des TextPosition distincts.
-        // On les rattache à la lettre arabe la plus proche avant de réordonner les
-        // glyphes ; un signe ne doit jamais être inversé comme s'il était une lettre.
+        val physicalIndex = IdentityHashMap<PositionedPdfGlyph, Int>()
+        physicalOrder.forEachIndexed { index, glyph -> physicalIndex[glyph] = index }
+
+        // Ordre du flux de contenu (tri stable : à index égal, l'ordre d'entrée reste).
+        val streamOrder = glyphs.withIndex()
+            .sortedWith(compareBy<IndexedValue<PositionedPdfGlyph>>({ it.value.streamIndex }, { it.index }))
+            .map { it.value }
+
+        // Un signe appartient à l'un des deux glyphes de base voisins dans le flux ;
+        // on choisit celui dont l'intervalle [x, x + largeur] est le plus proche.
         val marksByBase = mutableMapOf<Int, MutableList<String>>()
         val attachedMarks = BooleanArray(physicalOrder.size)
 
-        for (markIndex in physicalOrder.indices) {
-            val markText = cleanGlyphText(physicalOrder[markIndex].text)
+        for (position in streamOrder.indices) {
+            val mark = streamOrder[position]
+            val markText = cleanGlyphText(mark.text)
             if (!isCombiningMarksOnly(markText)) continue
 
-            val baseIndex = findNearestArabicBase(markIndex, physicalOrder)
-            if (baseIndex != null) {
-                marksByBase.getOrPut(baseIndex) { mutableListOf() }.add(markText)
-                attachedMarks[markIndex] = true
-            }
+            val base = chooseBase(
+                mark = mark,
+                next = adjacentBase(streamOrder, position, 1),
+                previous = adjacentBase(streamOrder, position, -1),
+                glyphs = physicalOrder
+            ) ?: continue
+
+            val baseIdx = physicalIndex[base] ?: continue
+            val markIdx = physicalIndex[mark] ?: continue
+            marksByBase.getOrPut(baseIdx) { mutableListOf() }.add(markText)
+            attachedMarks[markIdx] = true
         }
 
         val result = StringBuilder()
@@ -254,8 +297,6 @@ internal object ArabicPdfTextReconstructor {
             if (cleaned.isEmpty()) continue
 
             if (cleaned.all { it.isWhitespace() }) {
-                // Une séquence latine peut contenir plusieurs mots (ex. "ABC 12").
-                // L'espace reste dans le même tampon pour inverser toute la séquence.
                 if (isMeaningfulSpace(glyph)) {
                     if (leftToRightRun.isNotEmpty()) {
                         if (leftToRightRun.lastOrNull() != " ") {
@@ -270,7 +311,9 @@ internal object ArabicPdfTextReconstructor {
 
             val decorated = buildString {
                 append(cleaned)
-                marksByBase[index]?.forEach { mark -> append(mark) }
+                // Deux fois le même signe sur une même lettre = doublon d'extraction.
+                // NFKC (appliqué ensuite) remet shadda + voyelle dans l'ordre canonique.
+                marksByBase[index]?.distinct()?.forEach { mark -> append(mark) }
             }
 
             when (directionOf(decorated)) {
@@ -286,30 +329,66 @@ internal object ArabicPdfTextReconstructor {
         return result.toString().replace(Regex(" {2,}"), " ").trim()
     }
 
-    private fun findNearestArabicBase(
-        markIndex: Int,
-        glyphs: List<PositionedPdfGlyph>
-    ): Int? {
-        val mark = glyphs[markIndex]
-        val markX = mark.x
-        val candidates = glyphs.indices
-            .asSequence()
-            .filter { it != markIndex }
-            .filter { index -> containsArabicLetter(cleanGlyphText(glyphs[index].text)) }
-            .filter { index -> !hasMeaningfulSpaceBetween(markX, glyphs[index].x, glyphs) }
-            .map { index ->
-                val base = glyphs[index]
-                // Dans une ligne arabe, TextPosition.x correspond à l'origine du
-                // glyphe côté droit ; son centre est donc x - largeur/2.
-                val baseCenter = base.x - (base.width / 2f)
-                val horizontalDistance = abs(markX - baseCenter)
-                val verticalDistance = abs(mark.y - base.y)
-                val score = horizontalDistance + verticalDistance * 0.8f
-                Triple(index, score, max(mark.fontSize, base.fontSize))
+    private fun adjacentBase(
+        streamOrder: List<PositionedPdfGlyph>,
+        from: Int,
+        step: Int
+    ): PositionedPdfGlyph? {
+        var index = from + step
+        while (index >= 0 && index < streamOrder.size) {
+            val candidate = streamOrder[index]
+            val text = cleanGlyphText(candidate.text)
+            when {
+                text.isEmpty() || isCombiningMarksOnly(text) -> index += step
+                text.all { it.isWhitespace() } -> return null
+                containsArabicLetter(text) -> return candidate
+                else -> return null
             }
-            .filter { (_, score, fontSize) -> score <= max(6f, fontSize * 0.85f) }
+        }
+        return null
+    }
 
-        return candidates.minByOrNull { it.second }?.first
+    private fun chooseBase(
+        mark: PositionedPdfGlyph,
+        next: PositionedPdfGlyph?,
+        previous: PositionedPdfGlyph?,
+        glyphs: List<PositionedPdfGlyph>
+    ): PositionedPdfGlyph? {
+        // En ordre visuel RTL, le signe précède sa base dans le flux : `next`
+        // passe avant `previous` en cas d'égalité.
+        return listOfNotNull(next, previous)
+            .map { base -> base to horizontalDistance(mark.x, base) }
+            .filter { (base, distance) ->
+                distance <= max(6f, max(mark.fontSize, base.fontSize) * 0.85f) &&
+                    !hasMeaningfulSpaceBetween(mark.x, nearestEdge(mark.x, base), glyphs)
+            }
+            .minByOrNull { it.second }
+            ?.first
+    }
+
+    /**
+     * TextPosition.x est le bord gauche du glyphe, quelle que soit la direction
+     * du script : l'intervalle occupé est [x, x + largeur].
+     * (L'ancien code utilisait x - largeur/2, du mauvais côté.)
+     */
+    private fun horizontalDistance(markX: Float, base: PositionedPdfGlyph): Float {
+        val left = base.x
+        val right = base.x + base.width
+        return when {
+            markX < left -> left - markX
+            markX > right -> markX - right
+            else -> 0f
+        }
+    }
+
+    private fun nearestEdge(markX: Float, base: PositionedPdfGlyph): Float {
+        val left = base.x
+        val right = base.x + base.width
+        return when {
+            markX < left -> left
+            markX > right -> right
+            else -> markX
+        }
     }
 
     private fun hasMeaningfulSpaceBetween(
@@ -378,7 +457,5 @@ internal object ArabicPdfTextReconstructor {
     }
 
     private fun lineTolerance(fontSize: Float): Float =
-        // Tolérance élargie pour inclure les signes suscrits/souscrits dans la
-        // même ligne que leur lettre, sans fusionner deux lignes de texte voisines.
         max(4f, min(max(fontSize, 12f) * 0.4f, 10f))
 }
