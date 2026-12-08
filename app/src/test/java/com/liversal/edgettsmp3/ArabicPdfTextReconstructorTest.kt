@@ -66,4 +66,32 @@ class ArabicPdfTextReconstructorTest {
         expectedSpaceWidth = 4f,
         fontSize = 18f
     )
+    @Test
+    fun `attaches detached Arabic diacritics to the nearest base letter`() {
+        val glyphs = listOf(
+            glyph("ب", 10f, width = 6f),
+            glyph("َ", 9.5f, width = 0f),
+            glyph("ت", 30f, width = 6f),
+            glyph("ِ", 29.5f, width = 0f)
+        )
+
+        assertEquals("تِبَ", ArabicPdfTextReconstructor.reconstructLine(glyphs))
+    }
+
+    @Test
+    fun `does not attach a diacritic across a meaningful word space`() {
+        val glyphs = listOf(
+            glyph("ب", 10f, width = 6f),
+            glyph(" ", 20f, width = 5f),
+            glyph("َ", 19f, width = 0f)
+        )
+
+        assertEquals("َ ب", ArabicPdfTextReconstructor.reconstructLine(glyphs))
+    }
+
+    @Test
+    fun `preserves replacement marker for a glyph without Unicode mapping`() {
+        assertEquals("�", ArabicPdfTextReconstructor.reconstructLine(listOf(glyph("�", 10f))))
+    }
+
 }
