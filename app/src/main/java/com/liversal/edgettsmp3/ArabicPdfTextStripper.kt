@@ -102,21 +102,28 @@ internal class ArabicPdfTextStripper : PDFTextStripper() {
 
         return try {
             val glyphId = descendant.codeToGID(code)
-            val unicodeCandidates = trueTypeFont.getUnicodeCmapLookup(false)
-                ?.getCharCodes(glyphId)
-                ?: return null
 
-            val codePoint = unicodeCandidates.firstOrNull { candidate ->
-                Character.isValidCodePoint(candidate) &&
-                    candidate != 0 &&
-                    Character.UnicodeScript.of(candidate) == Character.UnicodeScript.ARABIC
-            } ?: unicodeCandidates.firstOrNull { candidate ->
-                Character.isValidCodePoint(candidate) &&
-                    candidate != 0 &&
-                    !Character.isISOControl(candidate)
-            } ?: return null
+            // Première tentative : remonter les substitutions OpenType (GSUB).
+            // C'est nécessaire pour les formes arabes contextuelles et ligatures
+            // qui n'ont pas d'entrée directe dans le cmap Unicode de la police.
+            ArabicGsubUnicodeResolver.resolve(trueTypeFont, glyphId)
+                ?: run {
+                    val unicodeCandidates = trueTypeFont.getUnicodeCmapLookup(false)
+                        ?.getCharCodes(glyphId)
+                        ?: return null
 
-            String(Character.toChars(codePoint))
+                    val candidates = unicodeCandidates
+                        .filter { candidate ->
+                            Character.isValidCodePoint(candidate) &&
+                                candidate != 0 &&
+                                !Character.isISOControl(candidate)
+                        }
+                        .map { candidate -> String(Character.toChars(candidate)) }
+                        .distinct()
+
+                    // Ne jamais choisir arbitrairement parmi plusieurs caractères.
+                    candidates.singleOrNull()
+                }
         } catch (_: Exception) {
             null
         }
