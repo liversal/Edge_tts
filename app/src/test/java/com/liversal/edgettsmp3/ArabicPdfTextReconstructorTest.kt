@@ -83,7 +83,7 @@ class ArabicPdfTextReconstructorTest {
         val glyphs = listOf(
             glyph("ب", 10f, width = 6f),
             glyph(" ", 20f, width = 5f),
-            glyph("َ", 19f, width = 0f)
+            glyph("َ", 21f, width = 0f)
         )
 
         assertEquals("َ ب", ArabicPdfTextReconstructor.reconstructLine(glyphs))
