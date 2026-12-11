@@ -115,4 +115,29 @@ class LanguageSplitterTest {
         val chunks = splitter.split("... \n --- \n ؟؟؟")
         assertTrue(chunks.isEmpty())
     }
+
+    @Test
+    fun `long vocalized Arabic text with BOM and XML characters preserves all words within safe SSML byte budget`() = runTest {
+        val splitter = LanguageSplitter(latinDetector = fakeDetector)
+        val paragraphs = List(40) { idx ->
+            "«الْفِقْرَةُ رَقْمُ ${idx + 1}»: قَالَ سُوبَارُو «مَا هَذَا & <تَجْرِبَة>» ثُمَّ تَقَدَّمَ بِبُطْءٍ شَدِيدٍ!"
+        }
+        val rawText = "\uFEFF" + paragraphs.joinToString("\r\n\r\n")
+
+        val chunks = splitter.split(rawText)
+        assertTrue(chunks.size > 1)
+        for (chunk in chunks) {
+            assertEquals(LanguageSplitter.VOICE_AR, chunk.voice)
+            assertTrue("BOM should be stripped", !chunk.text.contains('\uFEFF'))
+            val escapedLen = EdgeTtsClient.escapeXmlForSsml(chunk.text).toByteArray(Charsets.UTF_8).size
+            assertTrue(
+                "Escaped chunk exceeded DEFAULT_CHUNK_UTF8_BYTES: $escapedLen",
+                escapedLen <= LanguageSplitter.DEFAULT_CHUNK_UTF8_BYTES
+            )
+        }
+
+        val reconstructed = chunks.joinToString("\n") { it.text }
+        assertTrue(reconstructed.contains("رَقْمُ 1"))
+        assertTrue(reconstructed.contains("رَقْمُ 40"))
+    }
 }

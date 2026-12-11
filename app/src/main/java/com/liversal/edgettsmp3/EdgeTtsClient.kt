@@ -8,7 +8,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
@@ -29,15 +31,42 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
-class EdgeTtsClient(
-    private val httpClient: OkHttpClient = createDefaultOkHttpClient(),
-    private val chromiumFullVersion: String = CHROMIUM_FULL_VERSION
+class EdgeTtsClient internal constructor(
+    private val httpClient: OkHttpClient,
+    private val webSocketFactory: WebSocket.Factory,
+    private val chromiumFullVersion: String,
+    private val maxConcurrentConnections: Int,
+    private val minRequestIntervalMs: Long,
+    private val chunkTimeoutMs: Long,
+    private val maxAttempts: Int,
+    private val retryBaseDelayMs: Long,
+    private val errorCooldownMs: Long
 ) {
+    constructor(
+        httpClient: OkHttpClient = createDefaultOkHttpClient(),
+        chromiumFullVersion: String = CHROMIUM_FULL_VERSION
+    ) : this(
+        httpClient = httpClient,
+        webSocketFactory = httpClient,
+        chromiumFullVersion = chromiumFullVersion,
+        maxConcurrentConnections = MAX_CONCURRENT_CONNECTIONS,
+        minRequestIntervalMs = MIN_REQUEST_INTERVAL_MS,
+        chunkTimeoutMs = CHUNK_TIMEOUT_MS,
+        maxAttempts = MAX_ATTEMPTS,
+        retryBaseDelayMs = RETRY_BASE_DELAY_MS,
+        errorCooldownMs = ERROR_COOLDOWN_MS
+    )
+
+    private class TruncatedAudioException(message: String) : IOException(message)
+
     private val clockSkewSeconds = AtomicLong(0L)
     private val secureRandom = SecureRandom()
+    private val pacingMutex = Mutex()
+    private var nextAllowedRequestAtMs = 0L
 
     private val chromiumMajorVersion: String = chromiumFullVersion.substringBefore(".")
     private val secMsGecVersion: String = "2-$chromiumFullVersion"
@@ -52,7 +81,7 @@ class EdgeTtsClient(
     ): List<ByteArray> {
         if (chunks.isEmpty()) return emptyList()
 
-        val semaphore = Semaphore(MAX_CONCURRENT_CONNECTIONS)
+        val semaphore = Semaphore(maxConcurrentConnections)
         val completedCounter = AtomicInteger(0)
         val total = chunks.size
         val sessionMuid = generateRandomMuid()
@@ -60,11 +89,13 @@ class EdgeTtsClient(
         return coroutineScope {
             chunks.mapIndexed { index, chunk ->
                 async(Dispatchers.IO) {
-                    if (index in 1 until MAX_CONCURRENT_CONNECTIONS) {
-                        delay(STAGGER_DELAY_MS * index)
-                    }
                     semaphore.withPermit {
-                        val audioBytes = synthesizeChunkWithRetries(chunk, index, sessionMuid)
+                        val audioBytes = synthesizeChunkResilient(
+                            chunk = chunk,
+                            chunkIndex = index,
+                            sessionMuid = sessionMuid,
+                            splitDepth = 0
+                        )
                         val done = completedCounter.incrementAndGet()
                         onProgress(done, total)
                         audioBytes
@@ -74,42 +105,146 @@ class EdgeTtsClient(
         }
     }
 
-    private suspend fun synthesizeChunkWithRetries(
+    private suspend fun awaitRequestSlot() {
+        if (minRequestIntervalMs <= 0L && errorCooldownMs <= 0L) return
+        val waitMs = pacingMutex.withLock {
+            val now = System.currentTimeMillis()
+            val scheduledAt = maxOf(now, nextAllowedRequestAtMs)
+            nextAllowedRequestAtMs = scheduledAt + minRequestIntervalMs
+            scheduledAt - now
+        }
+        if (waitMs > 0L) {
+            delay(waitMs)
+        }
+    }
+
+    private suspend fun applyErrorCooldown(extraMs: Long = errorCooldownMs) {
+        if (extraMs <= 0L) return
+        pacingMutex.withLock {
+            val target = System.currentTimeMillis() + extraMs
+            if (target > nextAllowedRequestAtMs) {
+                nextAllowedRequestAtMs = target
+            }
+        }
+    }
+
+    private suspend fun synthesizeChunkResilient(
         chunk: LanguageSplitter.TtsChunk,
         chunkIndex: Int,
-        sessionMuid: String
+        sessionMuid: String,
+        splitDepth: Int
     ): ByteArray {
         var lastError: Throwable? = null
+        var currentMuid = sessionMuid
+        var consecutiveTruncationErrors = 0
 
-        for (attempt in 1..MAX_ATTEMPTS) {
+        for (attempt in 1..maxAttempts) {
             try {
-                val audioBytes = withTimeout(CHUNK_TIMEOUT_MS) {
-                    synthesizeSingleChunk(chunk, sessionMuid)
+                awaitRequestSlot()
+                val audioBytes = withTimeout(chunkTimeoutMs) {
+                    synthesizeSingleChunk(chunk, currentMuid)
                 }
-                if (audioBytes.isEmpty()) {
-                    throw IOException("Flux audio vide reçu pour le bloc ${chunkIndex + 1}.")
-                }
+                validateAudioCompleteness(chunk.text, audioBytes, chunkIndex)
                 return audioBytes
+            } catch (e: TruncatedAudioException) {
+                lastError = e
+                consecutiveTruncationErrors++
+                applyErrorCooldown()
+                httpClient.connectionPool.evictAll()
+                currentMuid = generateRandomMuid()
+
+                if (consecutiveTruncationErrors >= 2 && splitDepth < MAX_BISECT_DEPTH) {
+                    val halves = splitChunkInHalf(chunk)
+                    if (halves != null) {
+                        val firstAudio = synthesizeChunkResilient(
+                            chunk = halves.first,
+                            chunkIndex = chunkIndex,
+                            sessionMuid = currentMuid,
+                            splitDepth = splitDepth + 1
+                        )
+                        val secondAudio = synthesizeChunkResilient(
+                            chunk = halves.second,
+                            chunkIndex = chunkIndex,
+                            sessionMuid = currentMuid,
+                            splitDepth = splitDepth + 1
+                        )
+                        return concatByteArrays(firstAudio, secondAudio)
+                    }
+                }
             } catch (e: TimeoutCancellationException) {
                 lastError = IOException(
-                    "Délai d'attente dépassé (${CHUNK_TIMEOUT_MS / 1000} s) pour le bloc ${chunkIndex + 1}.",
+                    "Délai d'attente dépassé (${chunkTimeoutMs / 1000} s) pour le bloc ${chunkIndex + 1}.",
                     e
                 )
+                applyErrorCooldown()
+                httpClient.connectionPool.evictAll()
+                currentMuid = generateRandomMuid()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 lastError = e
+                applyErrorCooldown()
+                httpClient.connectionPool.evictAll()
+                currentMuid = generateRandomMuid()
             }
 
-            if (attempt < MAX_ATTEMPTS) {
-                delay(RETRY_BASE_DELAY_MS * attempt)
+            // Si un gros bloc échoue de façon répétée, tenter un découpage automatique en 2 sous-blocs.
+            if (attempt == BISECT_AFTER_ATTEMPT && splitDepth < MAX_BISECT_DEPTH) {
+                val halves = splitChunkInHalf(chunk)
+                if (halves != null) {
+                    val firstAudio = synthesizeChunkResilient(
+                        chunk = halves.first,
+                        chunkIndex = chunkIndex,
+                        sessionMuid = currentMuid,
+                        splitDepth = splitDepth + 1
+                    )
+                    val secondAudio = synthesizeChunkResilient(
+                        chunk = halves.second,
+                        chunkIndex = chunkIndex,
+                        sessionMuid = currentMuid,
+                        splitDepth = splitDepth + 1
+                    )
+                    return concatByteArrays(firstAudio, secondAudio)
+                }
+            }
+
+            if (attempt < maxAttempts && retryBaseDelayMs > 0L) {
+                val exponentialDelay = (retryBaseDelayMs * (1L shl (attempt - 1).coerceAtMost(4)))
+                    .coerceAtMost(MAX_RETRY_DELAY_MS)
+                val jitter = secureRandom.nextInt(RETRY_JITTER_MS).toLong()
+                delay(exponentialDelay + jitter)
             }
         }
 
         throw IOException(
-            "Échec de la synthèse du bloc ${chunkIndex + 1} après $MAX_ATTEMPTS tentatives : ${lastError?.message ?: "erreur inconnue"}",
+            "Échec de la synthèse du bloc ${chunkIndex + 1} après $maxAttempts tentatives : ${lastError?.message ?: "erreur inconnue"}",
             lastError
         )
+    }
+
+    private fun validateAudioCompleteness(
+        chunkText: String,
+        audioBytes: ByteArray,
+        chunkIndex: Int
+    ) {
+        if (audioBytes.isEmpty()) {
+            throw TruncatedAudioException("Flux audio vide reçu pour le bloc ${chunkIndex + 1}.")
+        }
+        if (!hasValidMp3AudioFrame(audioBytes)) {
+            throw TruncatedAudioException(
+                "Flux MP3 invalide ou corrompu reçu pour le bloc ${chunkIndex + 1} (${audioBytes.size} octets)."
+            )
+        }
+        val baseChars = countBaseSpeakableChars(chunkText)
+        if (baseChars >= MIN_CHARS_FOR_DURATION_CHECK) {
+            val minExpectedBytes = baseChars * MIN_BYTES_PER_BASE_CHAR
+            if (audioBytes.size < minExpectedBytes) {
+                throw TruncatedAudioException(
+                    "Flux audio anormalement court pour le bloc ${chunkIndex + 1} " +
+                        "(${audioBytes.size} octets reçus pour $baseChars caractères prononçables)."
+                )
+            }
+        }
     }
 
     private suspend fun synthesizeSingleChunk(
@@ -141,14 +276,19 @@ class EdgeTtsClient(
 
         val deferred = CompletableDeferred<ByteArray>()
         val audioOutput = ByteArrayOutputStream()
+        val audioLock = Any()
+        val turnEndReceived = AtomicBoolean(false)
 
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 try {
                     val adjustedDate = Date(System.currentTimeMillis() + clockSkewSeconds.get() * 1000L)
                     val timestamp = formatEdgeTimestamp(adjustedDate)
-                    webSocket.send(buildSpeechConfigMessage(timestamp))
-                    webSocket.send(
+                    val configSent = webSocket.send(buildSpeechConfigMessage(timestamp))
+                    if (!configSent) {
+                        throw IOException("Impossible d'envoyer la configuration speech.config sur le WebSocket.")
+                    }
+                    val ssmlSent = webSocket.send(
                         buildSsmlMessage(
                             requestId = requestId,
                             timestamp = timestamp,
@@ -156,6 +296,9 @@ class EdgeTtsClient(
                             text = chunk.text
                         )
                     )
+                    if (!ssmlSent) {
+                        throw IOException("Impossible d'envoyer le message SSML sur le WebSocket.")
+                    }
                 } catch (t: Throwable) {
                     deferred.completeExceptionally(t)
                     webSocket.cancel()
@@ -166,7 +309,9 @@ class EdgeTtsClient(
                 try {
                     val payload = extractAudioPayload(bytes.toByteArray())
                     if (payload != null && payload.isNotEmpty()) {
-                        audioOutput.write(payload)
+                        synchronized(audioLock) {
+                            audioOutput.write(payload)
+                        }
                     }
                 } catch (t: Throwable) {
                     deferred.completeExceptionally(t)
@@ -175,36 +320,34 @@ class EdgeTtsClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (text.contains("Path:turn.end")) {
-                    deferred.complete(audioOutput.toByteArray())
+                if (isTurnEndMessage(text)) {
+                    turnEndReceived.set(true)
+                    val resultBytes = synchronized(audioLock) { audioOutput.toByteArray() }
+                    deferred.complete(resultBytes)
                     webSocket.close(1000, "Done")
                 }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(1000, null)
-                if (!deferred.isCompleted) {
-                    val bytes = audioOutput.toByteArray()
-                    if (bytes.isNotEmpty()) {
-                        deferred.complete(bytes)
-                    } else {
-                        deferred.completeExceptionally(
-                            IOException("Connexion WebSocket fermée prématurément ($code: $reason).")
+                if (!deferred.isCompleted && !turnEndReceived.get()) {
+                    val receivedBytes = synchronized(audioLock) { audioOutput.size() }
+                    deferred.completeExceptionally(
+                        TruncatedAudioException(
+                            "Connexion WebSocket fermée avant Path:turn.end ($code: $reason, $receivedBytes octets reçus)."
                         )
-                    }
+                    )
                 }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (!deferred.isCompleted) {
-                    val bytes = audioOutput.toByteArray()
-                    if (bytes.isNotEmpty()) {
-                        deferred.complete(bytes)
-                    } else {
-                        deferred.completeExceptionally(
-                            IOException("Connexion WebSocket fermée sans données audio ($code: $reason).")
+                if (!deferred.isCompleted && !turnEndReceived.get()) {
+                    val receivedBytes = synchronized(audioLock) { audioOutput.size() }
+                    deferred.completeExceptionally(
+                        TruncatedAudioException(
+                            "Connexion WebSocket fermée sans confirmation Path:turn.end ($code: $reason, $receivedBytes octets reçus)."
                         )
-                    }
+                    )
                 }
             }
 
@@ -230,7 +373,7 @@ class EdgeTtsClient(
             }
         }
 
-        val webSocket = httpClient.newWebSocket(request, listener)
+        val webSocket = webSocketFactory.newWebSocket(request, listener)
         try {
             return deferred.await()
         } catch (t: Throwable) {
@@ -264,11 +407,19 @@ class EdgeTtsClient(
         const val WSS_BASE_URL =
             "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1"
 
-        const val MAX_CONCURRENT_CONNECTIONS = 3
-        const val STAGGER_DELAY_MS = 250L
-        const val CHUNK_TIMEOUT_MS = 45_000L
-        const val MAX_ATTEMPTS = 4
+        const val MAX_CONCURRENT_CONNECTIONS = 2
+        const val MIN_REQUEST_INTERVAL_MS = 350L
+        const val ERROR_COOLDOWN_MS = 2_000L
+        const val CHUNK_TIMEOUT_MS = 60_000L
+        const val MAX_ATTEMPTS = 6
         const val RETRY_BASE_DELAY_MS = 1_500L
+        const val MAX_RETRY_DELAY_MS = 15_000L
+        private const val RETRY_JITTER_MS = 500
+        private const val BISECT_AFTER_ATTEMPT = 3
+        private const val MAX_BISECT_DEPTH = 3
+
+        internal const val MIN_CHARS_FOR_DURATION_CHECK = 80
+        internal const val MIN_BYTES_PER_BASE_CHAR = 60
 
         private const val WIN_EPOCH_SECONDS = 11_644_473_600L
         private const val FIVE_MINUTES_SECONDS = 300L
@@ -343,9 +494,9 @@ class EdgeTtsClient(
             return OkHttpClient.Builder()
                 .protocols(listOf(Protocol.HTTP_1_1))
                 .connectTimeout(20, TimeUnit.SECONDS)
-                .readTimeout(45, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
                 .writeTimeout(20, TimeUnit.SECONDS)
-                .pingInterval(20, TimeUnit.SECONDS)
+                .pingInterval(15, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .build()
         }
@@ -662,7 +813,8 @@ class EdgeTtsClient(
                     (code in 0x00..0x08) ||
                         code == 0x0B ||
                         code == 0x0C ||
-                        (code in 0x0E..0x1F)
+                        (code in 0x0E..0x1F) ||
+                        code == 0xFEFF
                 if (!isInvalidXmlControl) {
                     cleaned.append(ch)
                 }
@@ -728,6 +880,103 @@ class EdgeTtsClient(
             } else {
                 ByteArray(0)
             }
+        }
+
+        internal fun isTurnEndMessage(message: String): Boolean {
+            val headerSection = message.substringBefore("\r\n\r\n")
+            return headerSection.lineSequence().any { line ->
+                line.trim().equals("Path:turn.end", ignoreCase = true)
+            }
+        }
+
+        internal fun hasValidMp3AudioFrame(bytes: ByteArray): Boolean {
+            if (bytes.size < 4) return false
+            val limit = minOf(bytes.size - 3, 4096)
+            for (i in 0 until limit) {
+                val b0 = bytes[i].toInt() and 0xFF
+                val b1 = bytes[i + 1].toInt() and 0xFF
+                val b2 = bytes[i + 2].toInt() and 0xFF
+                if (b0 == 0xFF && (b1 and 0xE0) == 0xE0) {
+                    val version = (b1 ushr 3) and 0x03
+                    val layer = (b1 ushr 1) and 0x03
+                    val bitrateIdx = (b2 ushr 4) and 0x0F
+                    val sampleRateIdx = (b2 ushr 2) and 0x03
+                    if (version != 1 && layer != 0 && bitrateIdx != 0x0F && sampleRateIdx != 0x03) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        internal fun countBaseSpeakableChars(text: String): Int {
+            var count = 0
+            for (ch in text) {
+                if (ch == '\u0640') continue // Tatweel arabe non prononcé
+                val type = Character.getType(ch)
+                if (type == Character.NON_SPACING_MARK.toInt() ||
+                    type == Character.COMBINING_SPACING_MARK.toInt() ||
+                    type == Character.ENCLOSING_MARK.toInt()
+                ) {
+                    continue
+                }
+                if (ch.isLetterOrDigit()) {
+                    count++
+                }
+            }
+            return count
+        }
+
+        internal fun splitChunkInHalf(
+            chunk: LanguageSplitter.TtsChunk
+        ): Pair<LanguageSplitter.TtsChunk, LanguageSplitter.TtsChunk>? {
+            val text = chunk.text.trim()
+            if (text.length < 4) return null
+            val mid = text.length / 2
+
+            fun findBestSplit(predicate: (Int) -> Boolean, includeCharInLeft: Boolean): Int {
+                var bestIndex = -1
+                var bestDistance = Int.MAX_VALUE
+                for (i in 1 until text.length - 1) {
+                    if (predicate(i)) {
+                        val splitPos = if (includeCharInLeft) i + 1 else i
+                        if (splitPos in 1 until text.length) {
+                            val left = text.substring(0, splitPos).trim()
+                            val right = text.substring(splitPos).trim()
+                            if (LanguageSplitter.isSpeakable(left) && LanguageSplitter.isSpeakable(right)) {
+                                val dist = kotlin.math.abs(splitPos - mid)
+                                if (dist < bestDistance) {
+                                    bestDistance = dist
+                                    bestIndex = splitPos
+                                }
+                            }
+                        }
+                    }
+                }
+                return bestIndex
+            }
+
+            val splitPos = findBestSplit({ text[it] == '\n' }, includeCharInLeft = false)
+                .takeIf { it > 0 }
+                ?: findBestSplit(
+                    { text[it] in ".!?؟؛،:" },
+                    includeCharInLeft = true
+                ).takeIf { it > 0 }
+                ?: findBestSplit({ text[it].isWhitespace() }, includeCharInLeft = false)
+                    .takeIf { it > 0 }
+                ?: return null
+
+            val leftText = text.substring(0, splitPos).trim()
+            val rightText = text.substring(splitPos).trim()
+            return LanguageSplitter.TtsChunk(chunk.voice, leftText) to
+                LanguageSplitter.TtsChunk(chunk.voice, rightText)
+        }
+
+        private fun concatByteArrays(first: ByteArray, second: ByteArray): ByteArray {
+            val out = ByteArray(first.size + second.size)
+            System.arraycopy(first, 0, out, 0, first.size)
+            System.arraycopy(second, 0, out, first.size, second.size)
+            return out
         }
     }
 }

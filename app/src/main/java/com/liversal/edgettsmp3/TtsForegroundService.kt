@@ -7,10 +7,12 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.example.R
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
@@ -139,55 +141,69 @@ class TtsForegroundService : Service() {
     }
 
     private suspend fun processConversionJob(job: ConversionJob) {
-        // processConversionJob est exécuté par le worker Dispatchers.IO :
-        // la lecture des fichiers ne bloque donc jamais le thread principal.
-        val rawText = try {
-            val sourceFilePath = job.textFile?.trim()?.takeIf { it.isNotEmpty() }
-            if (sourceFilePath != null) {
-                TextFileExtractor.extract(sourceFilePath)
-            } else {
-                job.text?.takeIf { it.isNotBlank() }
-                    ?: throw IOException("Aucun texte fourni : renseignez l'extra 'text' ou 'text_file'.")
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            sendResultBroadcast(
-                context = this,
-                success = false,
-                audioFile = "",
-                error = e.message?.takeIf { it.isNotBlank() }
-                    ?: "Impossible de récupérer le texte à convertir (${e.javaClass.simpleName})."
-            )
-            return
-        }
-
-        // Enregistre le texte exact avant le découpage linguistique et la synthèse.
-        var extractedTextFilePath = ""
-        try {
-            val requestedPreviewPath = job.extractedTextFile?.trim()?.takeIf { it.isNotEmpty() }
-            if (requestedPreviewPath != null) {
-                val previewFile = resolveExtractedTextFile(requestedPreviewPath, job.textFile, job.audioFile)
-                writeExtractedText(previewFile, rawText)
-                extractedTextFilePath = previewFile.absolutePath
-            }
-        } catch (e: Exception) {
-            sendResultBroadcast(
-                context = this,
-                success = false,
-                audioFile = "",
-                error = "Impossible d'enregistrer le texte extrait : ${e.message ?: e.javaClass.simpleName}"
-            )
-            return
-        }
-
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         val wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
             setReferenceCounted(false)
         }
+        val wifiLock = runCatching {
+            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiManager?.createWifiLock(wifiMode, WIFI_LOCK_TAG)?.apply {
+                setReferenceCounted(false)
+            }
+        }.getOrNull()
 
         wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS)
+        runCatching { wifiLock?.acquire() }
+
+        var extractedTextFilePath = ""
         try {
+            // processConversionJob est exécuté par le worker Dispatchers.IO :
+            // la lecture des fichiers ne bloque donc jamais le thread principal.
+            val rawText = try {
+                val sourceFilePath = job.textFile?.trim()?.takeIf { it.isNotEmpty() }
+                if (sourceFilePath != null) {
+                    TextFileExtractor.extract(sourceFilePath)
+                } else {
+                    job.text?.takeIf { it.isNotBlank() }
+                        ?: throw IOException("Aucun texte fourni : renseignez l'extra 'text' ou 'text_file'.")
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                sendResultBroadcast(
+                    context = this,
+                    success = false,
+                    audioFile = "",
+                    error = e.message?.takeIf { it.isNotBlank() }
+                        ?: "Impossible de récupérer le texte à convertir (${e.javaClass.simpleName})."
+                )
+                return
+            }
+
+            // Enregistre le texte exact avant le découpage linguistique et la synthèse.
+            try {
+                val requestedPreviewPath = job.extractedTextFile?.trim()?.takeIf { it.isNotEmpty() }
+                if (requestedPreviewPath != null) {
+                    val previewFile = resolveExtractedTextFile(requestedPreviewPath, job.textFile, job.audioFile)
+                    writeExtractedText(previewFile, rawText)
+                    extractedTextFilePath = previewFile.absolutePath
+                }
+            } catch (e: Exception) {
+                sendResultBroadcast(
+                    context = this,
+                    success = false,
+                    audioFile = "",
+                    error = "Impossible d'enregistrer le texte extrait : ${e.message ?: e.javaClass.simpleName}"
+                )
+                return
+            }
+
             updateNotification(
                 contentText = getString(R.string.notification_preparing),
                 progress = 0,
@@ -215,12 +231,23 @@ class TtsForegroundService : Service() {
                 indeterminate = false
             )
 
+            var lastNotificationUpdateAt = SystemClock.elapsedRealtime()
             val audioParts = edgeTtsClient.synthesizeAll(chunks) { completed, total ->
-                updateNotification(
-                    contentText = getString(R.string.notification_progress, completed, total),
-                    progress = completed,
-                    max = total,
-                    indeterminate = false
+                val now = SystemClock.elapsedRealtime()
+                if (completed == total || now - lastNotificationUpdateAt >= MIN_NOTIFICATION_UPDATE_INTERVAL_MS) {
+                    lastNotificationUpdateAt = now
+                    updateNotification(
+                        contentText = getString(R.string.notification_progress, completed, total),
+                        progress = completed,
+                        max = total,
+                        indeterminate = false
+                    )
+                }
+            }
+
+            if (audioParts.size != chunks.size || audioParts.any { it.isEmpty() }) {
+                throw IOException(
+                    "Synthèse incomplète détectée (${audioParts.count { it.isNotEmpty() }}/${chunks.size} blocs audio valides)."
                 )
             }
 
@@ -241,6 +268,9 @@ class TtsForegroundService : Service() {
                 error = ""
             )
         } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) {
+                throw t
+            }
             sendResultBroadcast(
                 context = this,
                 success = false,
@@ -250,6 +280,11 @@ class TtsForegroundService : Service() {
                     ?: "Erreur lors de la conversion TTS (${t.javaClass.simpleName})."
             )
         } finally {
+            runCatching {
+                if (wifiLock != null && wifiLock.isHeld) {
+                    wifiLock.release()
+                }
+            }
             if (wakeLock.isHeld) {
                 try {
                     wakeLock.release()
@@ -392,7 +427,9 @@ class TtsForegroundService : Service() {
         private const val NOTIFICATION_CHANNEL_ID = "edge_tts_conversion_channel"
         private const val NOTIFICATION_ID = 1001
         private const val WAKE_LOCK_TAG = "EdgeTtsMp3:TtsWakeLock"
-        private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
+        private const val WIFI_LOCK_TAG = "EdgeTtsMp3:TtsWifiLock"
+        private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L
+        private const val MIN_NOTIFICATION_UPDATE_INTERVAL_MS = 1_500L
 
         fun sendResultBroadcast(
             context: Context,

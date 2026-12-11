@@ -12,7 +12,7 @@ import kotlin.coroutines.resume
  */
 class LanguageSplitter(
     private val latinDetector: LatinLanguageDetector = MlKitLatinLanguageDetector(),
-    private val maxChunkUtf8Bytes: Int = MAX_CHUNK_UTF8_BYTES
+    private val maxChunkUtf8Bytes: Int = DEFAULT_CHUNK_UTF8_BYTES
 ) : Closeable {
 
     enum class Script {
@@ -88,7 +88,10 @@ class LanguageSplitter(
      * pour la synthèse Edge TTS (chacun <= 1 800 octets UTF-8 et prononçable).
      */
     suspend fun split(rawText: String, forcedVoice: String? = null): List<TtsChunk> {
-        val normalized = rawText.replace("\r\n", "\n").replace("\r", "\n")
+        val normalized = rawText
+            .replace("\uFEFF", "")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
         if (normalized.isBlank()) return emptyList()
 
         val explicitVoice = forcedVoice?.trim()
@@ -156,6 +159,7 @@ class LanguageSplitter(
         const val VOICE_FR = "fr-FR-HenriNeural"
         const val VOICE_EN = "en-US-ChristopherNeural"
         const val MAX_CHUNK_UTF8_BYTES = 1800
+        const val DEFAULT_CHUNK_UTF8_BYTES = 1200
 
         private val TOKEN_REGEX = Regex("\\n+|\\S+")
         private val SENTENCE_SPLIT_REGEX = Regex("(?<=[.!?؟؛،])\\s+|(?<=[.!?؟؛،])(?=[^.!?؟؛،\\s])")
@@ -305,17 +309,24 @@ class LanguageSplitter(
             return text.toByteArray(Charsets.UTF_8).size
         }
 
+        internal fun ssmlSafeUtf8Size(text: String): Int {
+            val rawSize = utf8Size(text)
+            val escapedSize = EdgeTtsClient.escapeXmlForSsml(text).toByteArray(Charsets.UTF_8).size
+            return maxOf(rawSize, escapedSize)
+        }
+
         /**
-         * Découpe un texte en sous-blocs ne dépassant jamais [maxBytes] octets UTF-8 :
+         * Découpe un texte en sous-blocs ne dépassant jamais [maxBytes] octets UTF-8
+         * (y compris après échappement XML SSML) :
          * priorité 1 : sauts de ligne (\n),
          * priorité 2 : ponctuation de fin de phrase (., !, ?, ؟, ؛, ،),
          * priorité 3 : espaces,
          * sécurité finale : découpage propre par point de code Unicode.
          */
-        internal fun splitToUtf8Chunks(text: String, maxBytes: Int = MAX_CHUNK_UTF8_BYTES): List<String> {
+        internal fun splitToUtf8Chunks(text: String, maxBytes: Int = DEFAULT_CHUNK_UTF8_BYTES): List<String> {
             val trimmed = text.trim()
             if (trimmed.isEmpty()) return emptyList()
-            if (utf8Size(trimmed) <= maxBytes) return listOf(trimmed)
+            if (ssmlSafeUtf8Size(trimmed) <= maxBytes) return listOf(trimmed)
 
             val result = mutableListOf<String>()
             val lines = trimmed.split("\n")
@@ -335,19 +346,19 @@ class LanguageSplitter(
                 val line = rawLine.trim()
                 if (line.isEmpty()) {
                     // Préserve un saut de paragraphe si on a déjà du contenu dans le bloc courant
-                    if (current.isNotEmpty() && utf8Size("$current\n") <= maxBytes) {
+                    if (current.isNotEmpty() && ssmlSafeUtf8Size("$current\n") <= maxBytes) {
                         current.append('\n')
                     }
                     continue
                 }
 
-                if (utf8Size(line) <= maxBytes) {
+                if (ssmlSafeUtf8Size(line) <= maxBytes) {
                     if (current.isEmpty()) {
                         current.append(line)
                     } else {
                         val separator = if (current.endsWith("\n")) "" else "\n"
                         val candidate = "$current$separator$line"
-                        if (utf8Size(candidate) <= maxBytes) {
+                        if (ssmlSafeUtf8Size(candidate) <= maxBytes) {
                             current.append(separator).append(line)
                         } else {
                             flushCurrent()
@@ -384,12 +395,12 @@ class LanguageSplitter(
             }
 
             for (sentence in sentences) {
-                if (utf8Size(sentence) <= maxBytes) {
+                if (ssmlSafeUtf8Size(sentence) <= maxBytes) {
                     if (current.isEmpty()) {
                         current.append(sentence)
                     } else {
                         val candidate = "$current $sentence"
-                        if (utf8Size(candidate) <= maxBytes) {
+                        if (ssmlSafeUtf8Size(candidate) <= maxBytes) {
                             current.append(' ').append(sentence)
                         } else {
                             flushCurrent()
@@ -421,12 +432,12 @@ class LanguageSplitter(
             }
 
             for (word in words) {
-                if (utf8Size(word) <= maxBytes) {
+                if (ssmlSafeUtf8Size(word) <= maxBytes) {
                     if (current.isEmpty()) {
                         current.append(word)
                     } else {
                         val candidate = "$current $word"
-                        if (utf8Size(candidate) <= maxBytes) {
+                        if (ssmlSafeUtf8Size(candidate) <= maxBytes) {
                             current.append(' ').append(word)
                         } else {
                             flushCurrent()
@@ -452,7 +463,7 @@ class LanguageSplitter(
                 val cp = word.codePointAt(i)
                 val charCount = Character.charCount(cp)
                 val piece = word.substring(i, i + charCount)
-                val pieceBytes = utf8Size(piece)
+                val pieceBytes = ssmlSafeUtf8Size(piece)
                 if (currentBytes + pieceBytes > maxBytes && current.isNotEmpty()) {
                     result.add(current.toString())
                     current.clear()
