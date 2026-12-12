@@ -158,8 +158,8 @@ class LanguageSplitter(
         const val VOICE_AR = "ar-MA-JamalNeural"
         const val VOICE_FR = "fr-FR-HenriNeural"
         const val VOICE_EN = "en-US-ChristopherNeural"
-        const val MAX_CHUNK_UTF8_BYTES = 1800
-        const val DEFAULT_CHUNK_UTF8_BYTES = 1200
+        const val MAX_CHUNK_UTF8_BYTES = 2800
+        const val DEFAULT_CHUNK_UTF8_BYTES = 2800
 
         private val TOKEN_REGEX = Regex("\\n+|\\S+")
         private val SENTENCE_SPLIT_REGEX = Regex("(?<=[.!?؟؛،])\\s+|(?<=[.!?؟؛،])(?=[^.!?؟؛،\\s])")
@@ -310,9 +310,51 @@ class LanguageSplitter(
         }
 
         internal fun ssmlSafeUtf8Size(text: String): Int {
-            val rawSize = utf8Size(text)
-            val escapedSize = EdgeTtsClient.escapeXmlForSsml(text).toByteArray(Charsets.UTF_8).size
-            return maxOf(rawSize, escapedSize)
+            var rawBytes = 0
+            var escapedBytes = 0
+            var i = 0
+            val len = text.length
+            while (i < len) {
+                val ch = text[i]
+                if (Character.isHighSurrogate(ch) && i + 1 < len && Character.isLowSurrogate(text[i + 1])) {
+                    rawBytes += 4
+                    escapedBytes += 4
+                    i += 2
+                    continue
+                }
+                val code = ch.code
+                when {
+                    code <= 0x7F -> {
+                        rawBytes += 1
+                        val isInvalidControl =
+                            (code in 0x00..0x08) ||
+                                code == 0x0B ||
+                                code == 0x0C ||
+                                (code in 0x0E..0x1F)
+                        if (!isInvalidControl) {
+                            escapedBytes += when (ch) {
+                                '&' -> 5
+                                '<', '>' -> 4
+                                '"', '\'' -> 6
+                                else -> 1
+                            }
+                        }
+                    }
+                    code <= 0x7FF -> {
+                        rawBytes += 2
+                        escapedBytes += 2
+                    }
+                    code == 0xFEFF -> {
+                        rawBytes += 3
+                    }
+                    else -> {
+                        rawBytes += 3
+                        escapedBytes += 3
+                    }
+                }
+                i++
+            }
+            return maxOf(rawBytes, escapedBytes)
         }
 
         /**
@@ -331,6 +373,7 @@ class LanguageSplitter(
             val result = mutableListOf<String>()
             val lines = trimmed.split("\n")
             val current = StringBuilder()
+            var currentBytes = 0
 
             fun flushCurrent() {
                 if (current.isNotEmpty()) {
@@ -339,6 +382,7 @@ class LanguageSplitter(
                         result.add(piece)
                     }
                     current.clear()
+                    currentBytes = 0
                 }
             }
 
@@ -346,23 +390,28 @@ class LanguageSplitter(
                 val line = rawLine.trim()
                 if (line.isEmpty()) {
                     // Préserve un saut de paragraphe si on a déjà du contenu dans le bloc courant
-                    if (current.isNotEmpty() && ssmlSafeUtf8Size("$current\n") <= maxBytes) {
+                    if (current.isNotEmpty() && currentBytes + 1 <= maxBytes) {
                         current.append('\n')
+                        currentBytes += 1
                     }
                     continue
                 }
 
-                if (ssmlSafeUtf8Size(line) <= maxBytes) {
+                val lineBytes = ssmlSafeUtf8Size(line)
+                if (lineBytes <= maxBytes) {
                     if (current.isEmpty()) {
                         current.append(line)
+                        currentBytes = lineBytes
                     } else {
-                        val separator = if (current.endsWith("\n")) "" else "\n"
-                        val candidate = "$current$separator$line"
-                        if (ssmlSafeUtf8Size(candidate) <= maxBytes) {
-                            current.append(separator).append(line)
+                        val sepBytes = if (current.endsWith("\n")) 0 else 1
+                        if (currentBytes + sepBytes + lineBytes <= maxBytes) {
+                            if (sepBytes == 1) current.append('\n')
+                            current.append(line)
+                            currentBytes += sepBytes + lineBytes
                         } else {
                             flushCurrent()
                             current.append(line)
+                            currentBytes = lineBytes
                         }
                     }
                 } else {
@@ -386,26 +435,29 @@ class LanguageSplitter(
 
             val result = mutableListOf<String>()
             val current = StringBuilder()
+            var currentBytes = 0
 
             fun flushCurrent() {
                 if (current.isNotEmpty()) {
                     result.add(current.toString())
                     current.clear()
+                    currentBytes = 0
                 }
             }
 
             for (sentence in sentences) {
-                if (ssmlSafeUtf8Size(sentence) <= maxBytes) {
+                val sentenceBytes = ssmlSafeUtf8Size(sentence)
+                if (sentenceBytes <= maxBytes) {
                     if (current.isEmpty()) {
                         current.append(sentence)
+                        currentBytes = sentenceBytes
+                    } else if (currentBytes + 1 + sentenceBytes <= maxBytes) {
+                        current.append(' ').append(sentence)
+                        currentBytes += 1 + sentenceBytes
                     } else {
-                        val candidate = "$current $sentence"
-                        if (ssmlSafeUtf8Size(candidate) <= maxBytes) {
-                            current.append(' ').append(sentence)
-                        } else {
-                            flushCurrent()
-                            current.append(sentence)
-                        }
+                        flushCurrent()
+                        current.append(sentence)
+                        currentBytes = sentenceBytes
                     }
                 } else {
                     flushCurrent()
@@ -423,26 +475,29 @@ class LanguageSplitter(
 
             val result = mutableListOf<String>()
             val current = StringBuilder()
+            var currentBytes = 0
 
             fun flushCurrent() {
                 if (current.isNotEmpty()) {
                     result.add(current.toString())
                     current.clear()
+                    currentBytes = 0
                 }
             }
 
             for (word in words) {
-                if (ssmlSafeUtf8Size(word) <= maxBytes) {
+                val wordBytes = ssmlSafeUtf8Size(word)
+                if (wordBytes <= maxBytes) {
                     if (current.isEmpty()) {
                         current.append(word)
+                        currentBytes = wordBytes
+                    } else if (currentBytes + 1 + wordBytes <= maxBytes) {
+                        current.append(' ').append(word)
+                        currentBytes += 1 + wordBytes
                     } else {
-                        val candidate = "$current $word"
-                        if (ssmlSafeUtf8Size(candidate) <= maxBytes) {
-                            current.append(' ').append(word)
-                        } else {
-                            flushCurrent()
-                            current.append(word)
-                        }
+                        flushCurrent()
+                        current.append(word)
+                        currentBytes = wordBytes
                     }
                 } else {
                     flushCurrent()

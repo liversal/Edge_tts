@@ -59,7 +59,6 @@ class TtsForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        PDFBoxResourceLoader.init(applicationContext)
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createNotificationChannel()
         languageSplitter = LanguageSplitter()
@@ -168,7 +167,9 @@ class TtsForegroundService : Service() {
             val rawText = try {
                 val sourceFilePath = job.textFile?.trim()?.takeIf { it.isNotEmpty() }
                 if (sourceFilePath != null) {
-                    TextFileExtractor.extract(sourceFilePath)
+                    TextFileExtractor.extract(sourceFilePath) {
+                        PDFBoxResourceLoader.init(applicationContext)
+                    }
                 } else {
                     job.text?.takeIf { it.isNotBlank() }
                         ?: throw IOException("Aucun texte fourni : renseignez l'extra 'text' ou 'text_file'.")
@@ -477,7 +478,7 @@ internal object Mp3FileWriter {
         try {
             // Les deux blocs use garantissent la fermeture des flux avant le renommage.
             FileOutputStream(tempFile).use { fos ->
-                val bos = BufferedOutputStream(fos, 32 * 1024)
+                val bos = BufferedOutputStream(fos, 64 * 1024)
                 for (part in audioParts) {
                     bos.write(part)
                 }

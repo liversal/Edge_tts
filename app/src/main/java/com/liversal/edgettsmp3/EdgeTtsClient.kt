@@ -13,6 +13,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -150,7 +151,6 @@ class EdgeTtsClient internal constructor(
                 lastError = e
                 consecutiveTruncationErrors++
                 applyErrorCooldown()
-                httpClient.connectionPool.evictAll()
                 currentMuid = generateRandomMuid()
 
                 if (consecutiveTruncationErrors >= 2 && splitDepth < MAX_BISECT_DEPTH) {
@@ -177,14 +177,12 @@ class EdgeTtsClient internal constructor(
                     e
                 )
                 applyErrorCooldown()
-                httpClient.connectionPool.evictAll()
                 currentMuid = generateRandomMuid()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 lastError = e
                 applyErrorCooldown()
-                httpClient.connectionPool.evictAll()
                 currentMuid = generateRandomMuid()
             }
 
@@ -407,15 +405,15 @@ class EdgeTtsClient internal constructor(
         const val WSS_BASE_URL =
             "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1"
 
-        const val MAX_CONCURRENT_CONNECTIONS = 2
-        const val MIN_REQUEST_INTERVAL_MS = 350L
-        const val ERROR_COOLDOWN_MS = 2_000L
-        const val CHUNK_TIMEOUT_MS = 60_000L
+        const val MAX_CONCURRENT_CONNECTIONS = 5
+        const val MIN_REQUEST_INTERVAL_MS = 60L
+        const val ERROR_COOLDOWN_MS = 600L
+        const val CHUNK_TIMEOUT_MS = 45_000L
         const val MAX_ATTEMPTS = 6
-        const val RETRY_BASE_DELAY_MS = 1_500L
-        const val MAX_RETRY_DELAY_MS = 15_000L
-        private const val RETRY_JITTER_MS = 500
-        private const val BISECT_AFTER_ATTEMPT = 3
+        const val RETRY_BASE_DELAY_MS = 500L
+        const val MAX_RETRY_DELAY_MS = 8_000L
+        private const val RETRY_JITTER_MS = 250
+        private const val BISECT_AFTER_ATTEMPT = 2
         private const val MAX_BISECT_DEPTH = 3
 
         internal const val MIN_CHARS_FOR_DURATION_CHECK = 80
@@ -491,11 +489,16 @@ class EdgeTtsClient internal constructor(
         private val HEX_CHARS = "0123456789ABCDEF".toCharArray()
 
         fun createDefaultOkHttpClient(): OkHttpClient {
+            val dispatcher = Dispatcher().apply {
+                maxRequests = 16
+                maxRequestsPerHost = 8
+            }
             return OkHttpClient.Builder()
+                .dispatcher(dispatcher)
                 .protocols(listOf(Protocol.HTTP_1_1))
-                .connectTimeout(20, TimeUnit.SECONDS)
-                .readTimeout(60, TimeUnit.SECONDS)
-                .writeTimeout(20, TimeUnit.SECONDS)
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(45, TimeUnit.SECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
                 .pingInterval(15, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .build()
@@ -806,7 +809,7 @@ class EdgeTtsClient internal constructor(
         }
 
         fun escapeXmlForSsml(rawText: String): String {
-            val cleaned = StringBuilder(rawText.length)
+            val out = StringBuilder(rawText.length + 16)
             for (ch in rawText) {
                 val code = ch.code
                 val isInvalidXmlControl =
@@ -815,16 +818,17 @@ class EdgeTtsClient internal constructor(
                         code == 0x0C ||
                         (code in 0x0E..0x1F) ||
                         code == 0xFEFF
-                if (!isInvalidXmlControl) {
-                    cleaned.append(ch)
+                if (isInvalidXmlControl) continue
+                when (ch) {
+                    '&' -> out.append("&amp;")
+                    '<' -> out.append("&lt;")
+                    '>' -> out.append("&gt;")
+                    '"' -> out.append("&quot;")
+                    '\'' -> out.append("&apos;")
+                    else -> out.append(ch)
                 }
             }
-            return cleaned.toString()
-                .replace("&", "&amp;")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;")
-                .replace("\"", "&quot;")
-                .replace("'", "&apos;")
+            return out.toString()
         }
 
         fun formatEdgeTimestamp(date: Date = Date()): String {
